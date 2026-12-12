@@ -153,3 +153,7 @@ By default, `run`, `batch` and `callpeaks` write per-library files.
 | `metrics.json` | Alignment, filtering, strand correlation, peak statistics, fraction of reads in peaks and timings |
 
 Counts use one-based retained row numbers. Peak IDs preserve the order before masking. The fraction of reads in peaks counts each fragment once. `--profile` adds synchronized GPU timings and increases wall time.
+
+For paired-end peak calls, `peaks.median_span_bp` in `metrics.json` (or `NAME_metrics.json` for `callpeak`) reports the lower median of the selected treatment fragments. This includes fragments outside peaks and excludes controls. After filtering, duplicate handling and any depth sampling, sort the **observed outer spans** in bases and take zero-based index `(n - 1) // 2`. The calculation uses the stored span without adding the TLEN adjustment. For BAMPE input the reader stores the absolute template length as the span.
+
+This QC value does not affect peak calling. It is absent for single-end libraries, alignment-only runs and empty treatments, and is written only when positive.
