@@ -1,4 +1,5 @@
 #include "nvichip/aligner_gpu.cuh"
+#include "nvichip/bwt.cuh"
 #include "sam_writer.hpp"
 #include "nvichip/fragment_store.cuh"
 
@@ -191,45 +192,14 @@ __device__ __forceinline__ uint8_t read_pen_oriented(
     return rc ? pen[len - 1 - pos] : pen[pos];
 }
 
-__device__ __forceinline__ uint32_t bt2_bwt_char(const Bt2IndexDeviceView& idx, uint32_t row) {
-    const uint32_t side = row / 192u;
-    const uint32_t off  = row - side * 192u;
-    const uint32_t word = idx.ebwt[static_cast<uint64_t>(side) * 16ull + (off >> 4)];
-    return (word >> ((off & 15u) << 1)) & 3u;
-}
-
-__device__ __forceinline__ uint32_t bt2_rank1(const Bt2IndexDeviceView& idx, uint32_t row, uint32_t c) {
-    const uint32_t side = row / 192u;
-    const uint32_t off  = row - side * 192u;
-    const uint32_t* s   = idx.ebwt + static_cast<uint64_t>(side) * 16ull;
-    uint32_t acc = s[12u + c] + idx.fchr[c];
-    if (c == 0u && (idx.z_off / 192u) == side && idx.z_off < row) {
-        acc -= 1u;
-    }
-    // All 48 B of packed bases precede the checkpoint in the same 64 B
-    // side. Fixed offsets let the GPU issue the reads together, avoiding
-    // divergent prefix loops during every dependent LF step.
-    const uint64_t mask_c = 0x5555555555555555ull * c;
-    const uint64_t tail = (1ull << ((off & 31u) << 1)) - 1ull;
-    const uint32_t full = off >> 5;
-    #pragma unroll
-    for (uint32_t j = 0; j < 6; ++j) {
-        uint64_t packed = static_cast<uint64_t>(s[2 * j]) | (static_cast<uint64_t>(s[2 * j + 1]) << 32);
-        uint64_t v = ~(packed ^ mask_c);
-        uint64_t good = v & (v >> 1) & 0x5555555555555555ull;
-        acc += __popcll(good & ((j < full) ? ~0ull : ((j == full) ? tail : 0ull)));
-    }
-    return acc;
-}
-
 __device__ __forceinline__ uint32_t bt2_resolve_sa(const Bt2IndexDeviceView& idx, uint32_t row) {
     uint32_t steps = 0;
     while ((row & idx.off_mask) != 0u) {
         if (row == idx.z_off) {
             return steps;
         }
-        uint32_t c = bt2_bwt_char(idx, row);
-        row = bt2_rank1(idx, row, c);
+        uint32_t c = bwt_symbol(idx.ebwt, row);
+        row = bwt_rank(idx.ebwt, idx.z_off, row, c);
         ++steps;
     }
     uint64_t sa = static_cast<uint64_t>(idx.offs[row >> idx.off_rate]) + steps;
@@ -323,15 +293,15 @@ __device__ __forceinline__ void bt2_backward_search(
         if (c >= 4u) { lo = hi = 0u; return; }
         if (hi - lo == 1u) {
             // A singleton interval needs only one rank query.
-            if (lo == idx.z_off || bt2_bwt_char(idx, lo) != c) {
+            if (lo == idx.z_off || bwt_symbol(idx.ebwt, lo) != c) {
                 lo = hi = 0u;
                 return;
             }
-            lo = bt2_rank1(idx, lo, c);
+            lo = bwt_rank(idx.ebwt, idx.z_off, lo, c);
             hi = lo + 1u;
         } else {
-            lo = bt2_rank1(idx, lo, c);
-            hi = bt2_rank1(idx, hi, c);
+            lo = bwt_rank(idx.ebwt, idx.z_off, lo, c);
+            hi = bwt_rank(idx.ebwt, idx.z_off, hi, c);
         }
         ++matched;
         if (check_depth > 0 && matched == check_depth && depth_cnt) {
@@ -535,10 +505,12 @@ __device__ __noinline__ int score_full_band(
                 ins[k] = allow_ins ? (higher_score(extend, open) ? extend : open) : neg;
                 if (higher_score(ins[k], best)) best = ins[k];
             }
+            // Reopening an existing deletion cannot beat extending it.
+            // Compute the open cost before the loop-carried dependency.
+            const int open = best - del_open;
             if (higher_score(del, best)) best = del;
             h[k] = best;
             row_max = max(row_max, best);
-            const int open = best - del_open;
             const int extend = del - del_ext;
             del = allow_del ? (higher_score(extend, open) ? extend : open) : neg;
         }
@@ -1872,7 +1844,7 @@ __global__ void pe_select_final_kernel(
         uint8_t from_rescue;
     };
 
-    // Only the best placement and the best *different* score enter MAPQ.
+    // The best placement and the best distinct placement enter MAPQ.
     // Keep them online instead of materializing a 32-element pool per thread.
     // Both 5' coordinates matter, including two alternatives for a single mate.
     PairCand best{};
@@ -1881,6 +1853,12 @@ __global__ void pe_select_final_kernel(
     uint32_t ties = 0;
     const int min1 = bt2_min_score(l1, params), min2 = bt2_min_score(l2, params);
     bool best_weak = false, second_weak = false, single_substitutions = false;
+    // With the default mismatch penalties, Phred scores below 30 cost
+    // two to four points. Custom scoring keeps the usual Bowtie2 rules.
+    const bool standard = params.mode == 0 && params.default_penalties &&
+                          params.np_penalty == 1 && !params.score_function;
+    constexpr int low_quality_cost = 4;
+    bool skipped_competitor = false;
 
     auto add_pair = [&](int32_t tid1, int32_t s1, int32_t e1, uint8_t rc1, int16_t sc1,
                         int32_t tid2, int32_t s2, int32_t e2, uint8_t rc2, int16_t sc2, uint8_t rescued) {
@@ -1890,11 +1868,16 @@ __global__ void pe_select_final_kernel(
             return;
         }
         const int32_t psc = static_cast<int32_t>(sc1) + static_cast<int32_t>(sc2);
-        // Model paired search tightening after two distinct placements.
-        // Never prune a better primary or a tie with the current best.
+        // Search tightening can hide a nearly identical copy if a weaker
+        // pair was seen first. Always keep alternatives within one
+        // low-quality substitution of a perfect pair.
         if (params.mode == 0 && second_sc != SCORE_NEG_INF && psc < best.pair_score) {
             const int floor = second_sc + 3 * (best.pair_score - second_sc) / 4;
-            if (psc <= floor) return;
+            const bool close = standard && best.pair_score == 0 && psc >= -low_quality_cost;
+            if (!close && psc <= floor) {
+                skipped_competitor |= psc > second_sc;
+                return;
+            }
         }
         const int32_t p1 = rc1 ? e1 : s1;
         const int32_t p2 = rc2 ? e2 : s2;
@@ -1967,6 +1950,22 @@ __global__ void pe_select_final_kernel(
     int min_p_sc = min1 + min2;
     const int max_p_sc = params.mode == 0 ? 0 : (l1 + l2) * params.match_bonus;
     int primary = best.pair_score;
+    bool normalize = false;
+    // A single low-quality mismatch can sharply reduce paired MAPQ even
+    // when each mate independently supports the same fragment. Require
+    // unique direct hits, no near match on either mate and a weak runner-up.
+    auto clear_hit = [](const ScoredCand* hits, int count) {
+        return count > 0 && !hits[0].sampled && (count == 1 || hits[1].score < -6);
+    };
+    if (standard && primary <= -2 && primary >= -low_quality_cost && has_second && second_weak &&
+        !skipped_competitor && !best.from_rescue && clear_hit(m1, k1) && clear_hit(m2, k2) &&
+        m1[0].score + m2[0].score == primary && (m1[0].score == 0 || m2[0].score == 0)) {
+        const bool first = m1[0].score < 0;
+        const auto& hit = first ? m1[0] : m2[0];
+        // Ambiguous bases can incur the same penalty as a substitution.
+        normalize = substitution_key(idx, hit.tid, hit.start, first ? seq1 + off1[p] : seq2 + off2[p],
+                                     first ? l1 : l2, hit.rc) >= 0;
+    }
     // A substitution confirmed by both overlapping mates can represent one
     // allele. Compare confidence relative to that allele only when the next
     // placement is weak on BOTH mates and well separated from the primary.
@@ -1977,12 +1976,13 @@ __global__ void pe_select_final_kernel(
         const int start2 = best.r2_5p - (best.rc2 ? l2 : 0);
         if (start1 < start2 + l2 && start2 < start1 + l1) {
             const auto key = substitution_key(idx, best.tid, start1, seq1 + off1[p], l1, best.rc1);
-            if (key >= 0 && key == substitution_key(idx, best.tid, start2, seq2 + off2[p], l2, best.rc2)) {
-                min_p_sc -= primary;
-                second_sc -= primary;
-                primary = 0;
-            }
+            normalize = key >= 0 && key == substitution_key(idx, best.tid, start2, seq2 + off2[p], l2, best.rc2);
         }
+    }
+    if (normalize) {
+        min_p_sc -= primary;
+        second_sc -= primary;
+        primary = 0;
     }
     uint8_t pair_mq = bt2_compute_mapq(primary, has_second, second_sc, min_p_sc, max_p_sc);
     // If both perfect-hit lists were sampled, neither mate can establish

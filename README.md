@@ -44,25 +44,29 @@ Run `nvichip --help` for supported options. The [command guide](docs/usage.md) c
 
 We tested two mouse libraries on Ubuntu 22.04 under WSL 2. The workstation had an **Intel Core i9-14900KF** with 24 cores and 32 threads, **64 GiB of RAM** and an **NVIDIA GeForce RTX 4090** with 24 GB of VRAM.
 
-Both workflows started with the same trimmed, gzipped FASTQ files. With peaks and QC, nvichip took **4.70 s for 29.29 million single-end reads** and **13.05 s for 9.44 million pairs**. Peaks alone took 4.53 s and 12.90 s.
+Starting from trimmed, gzipped FASTQ, nvichip produced peaks and QC in **3.70 s for 29.29 million single-end reads** and **5.92 s for 9.44 million pairs**. Peaks alone took 3.74 s and 5.89 s.
 
-![Peaks and QC ran 108.1× faster for single-end reads and 107.2× faster for pairs. All 31 paired-end reference peaks overlapped a call. Both boundaries matched for 15 peaks by default and 27 after refinement. Summit positions matched for 26 and 29 peaks.](docs/performance.svg)
+![Speedups through QC were 137.2× for single reads and 236.3× for pairs. Of 31 paired peaks, 14 intervals and 24 summits matched exactly by default. Refinement increased these to 27 intervals and 29 summits.](docs/performance.svg)
 
-Speedup compares the median of four nvichip runs with one recorded Tree of Life Clock (ToLC) run per library using Bowtie2, samtools and MACS3 through QC measurement. The CPU workflow also wrote alignments and additional QC reports. nvichip reports alignment, depth, duplicates, complexity and FRiP, but does not write ToLC’s full QC bundle.
+Speedup compares the [median of four nvichip runs](docs/qc-runs.csv) with one recorded Tree of Life Clock (ToLC) run per library using Bowtie2, samtools and MACS3 through QC measurement. The CPU workflow also wrote alignments and additional QC reports. GPU load was lower than in earlier benchmarks. See the [same-session comparison](BENCHMARKS.md#comparing-revisions) for the effect of this update.
 
-### Paired-end refinement
+### Paired-end peaks
 
-In a [separate run with QC](docs/refinement-runs.csv), `--refine-peaks` sent 999,696 of 9,442,493 pairs to Bowtie2. Both runs found all 31 reference peaks.
+Across [four paired-end fly H3K27ac libraries](BENCHMARKS.md#paired-end-h3k27ac-replicates), nvichip shared **99.80–99.89%** of peak coverage with ToLC. It matched both boundaries of 93,171 of 94,238 reference peaks and 3,990 of the 4,000 highest-ranked summit positions.
+
+The paired mouse library had only 31 peaks and 0.045% FRiP. All 31 overlapped a reference peak. In a [separate comparison](docs/refinement-runs.csv), `--refine-peaks` sent 999,690 pairs to Bowtie2.
 
 | Mode | Peaks and QC | Base-pair Jaccard | Exact intervals | Exact summits |
 |---|---:|---:|---:|---:|
-| Default | 12.99 s | 98.39% | 15/31 | 26/31 |
-| `--refine-peaks` | 197.48 s | 99.86% | 27/31 | 29/31 |
+| Default | 5.89 s | 98.05% | 14/31 | 24/31 |
+| `--refine-peaks` | 196.24 s | 99.86% | 27/31 | 29/31 |
 
-An exact interval needs both boundaries to match. By default, boundaries moved 3.05 bp on average and 11 of the 16 shifted intervals kept the same summit. Jaccard measures how much of the combined peak area the two workflows share.
-
-We used both libraries during development. The paired H3K27ac sample had just 31 peaks and 0.045% FRiP. Agreement alone cannot establish which peaks are biologically more accurate.
+Jaccard measures the share of the combined peak area covered by both workflows. By default the mouse peak boundaries moved 3.69 bp on average. The previous version matched one more interval and two more summits. Use refinement when close agreement with existing Bowtie2 calls matters.
 
 ### Alignment accuracy
 
-On [600,000 simulated pairs with known origins](BENCHMARKS.md#alignment-against-known-origins), nvichip retained 2,478 more correctly placed pairs than Bowtie2 at MAPQ 30. It retained 217 incorrectly placed pairs and Bowtie2 retained 214. See the [benchmark methods](BENCHMARKS.md) and [individual timings](docs/qc-runs.csv).
+On [600,000 simulated pairs with known origins](BENCHMARKS.md#alignment-against-known-origins), nvichip retained **3,693 more correct pairs and 140 fewer incorrect pairs** than Bowtie2 at MAPQ 30. Bowtie2 had zero errors on long pairs. Most of the reduction in errors came from short pairs.
+
+![Correct and incorrect placements among 300,000 pairs at each read length. Compared with the previous version, nvichip retained 1,522 more correct long pairs. On short pairs it retained 348 fewer correct pairs and 158 fewer wrong ones.](docs/alignment.svg)
+
+The [tests with real FASTQ quality scores](BENCHMARKS.md#varying-base-quality) also favored nvichip overall. These simulations test alignment. They cannot establish which workflow finds more biologically accurate peaks.

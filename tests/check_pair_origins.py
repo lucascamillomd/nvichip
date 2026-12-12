@@ -2,7 +2,8 @@
 
 import argparse
 from collections import Counter
-from itertools import accumulate
+from contextlib import ExitStack
+from itertools import accumulate, repeat, zip_longest
 import json
 from pathlib import Path
 import random
@@ -14,17 +15,38 @@ import pysam
 from compare_pairs import pairs
 
 
-def simulate(reference, directory, count, seed, read_length=150):
+def quality_pairs(r1, r2, length):
+    """Take paired Phred+33 profiles from the first sufficiently long records."""
+    for a, b in zip_longest(r1, r2):
+        if a is None or b is None or a.quality is None or b.quality is None:
+            raise ValueError("Expected two paired FASTQ files with qualities")
+        if a.name.removesuffix("/1") != b.name.removesuffix("/2"):
+            raise ValueError("Mismatched quality profile names")
+        if min(len(a.quality), len(b.quality)) >= length:
+            pair = a.quality[:length], b.quality[:length]
+            if any(min(q) < "!" or max(q) > "~" for q in pair):
+                raise ValueError("Invalid Phred+33 quality")
+            yield pair
+
+
+def simulate(reference, directory, count, seed, read_length=150, quality_files=None):
     """Sample FR pairs by genomic length, with independent substitution errors."""
     rng = random.Random(seed)
     complement = str.maketrans("ACGT", "TGCA")
-    quality = "8" * read_length  # Phred 23, approximately 0.5% errors
     truth = []
     with (
+        ExitStack() as stack,
         pysam.FastaFile(str(reference)) as fasta,
         (directory / "1.fq").open("w") as r1,
         (directory / "2.fq").open("w") as r2,
     ):
+        if quality_files:
+            inputs = [stack.enter_context(pysam.FastxFile(str(path))) for path in quality_files]
+            profiles = quality_pairs(*inputs, read_length)
+            error = {chr(q + 33): 10 ** (-q / 10) for q in range(94)}
+        else:
+            profiles = repeat(("8" * read_length,) * 2)  # Phred 23
+            error = {"8": 0.005}
         names = fasta.references
         cumulative = list(accumulate(fasta.lengths))
         for _ in range(100 * count):
@@ -39,9 +61,12 @@ def simulate(reference, directory, count, seed, read_length=150):
             mates = [(fragment[:read_length], (chrom.encode(), start + 1, False)),
                      (reverse, (chrom.encode(), end - read_length + 1, True))]
             rng.shuffle(mates)
-            for out, (sequence, _) in zip((r1, r2), mates):
-                read = "".join(rng.choice("ACGT".replace(base, "")) if rng.random() < 0.005 else base
-                               for base in sequence)
+            qualities = next(profiles, None)
+            if qualities is None:
+                raise ValueError("Insufficient FASTQ pairs for the requested read length")
+            for out, (sequence, _), quality in zip((r1, r2), mates, qualities):
+                read = "".join(rng.choice("ACGT".replace(base, "")) if rng.random() < error[q] else base
+                               for base, q in zip(sequence, quality))
                 out.write(f"@r{len(truth)}\n{read}\n+\n{quality}\n")
             truth.append((mates[0][1], mates[1][1]))
             if len(truth) == count:
@@ -71,6 +96,8 @@ def main():
     parser.add_argument("--prior-binary", type=Path, help="Also evaluate a previous nvichip build")
     parser.add_argument("--pairs", type=int, default=100000)
     parser.add_argument("--read-length", type=int, default=150, help="Bases per mate (default 150)")
+    parser.add_argument("--quality-fastq", type=Path, nargs=2, metavar=("R1", "R2"),
+                        help="Use paired Phred+33 scores and their implied substitution rates")
     parser.add_argument("--seed", type=int, default=20261212)
     args = parser.parse_args()
     if args.pairs < 1 or not Path(str(args.fasta) + ".fai").is_file():
@@ -79,7 +106,7 @@ def main():
         parser.error("Read length must fit the shortest simulated fragment (180 bp)")
     with TemporaryDirectory(prefix="nvichip-origins-") as tmp:
         directory = Path(tmp)
-        truth = simulate(args.fasta, directory, args.pairs, args.seed, args.read_length)
+        truth = simulate(args.fasta, directory, args.pairs, args.seed, args.read_length, args.quality_fastq)
         flags = ["-x", args.x, "-1", directory / "1.fq", "-2", directory / "2.fq", "--very-sensitive",
                  "--no-mixed", "--no-discordant", "--reorder", "-X", "500", "-p", "14", "--quiet"]
         commands = {"nvichip": [args.binary, "bowtie2"], "bowtie2": ["bowtie2"]}

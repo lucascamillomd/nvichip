@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from compare_peaks import interval_jaccard_and_overlap, load_peaks, peak_summary
+from compare_peaks import interval_jaccard_and_overlap, load_peaks, load_summits, peak_summary, summit_concordance
 
 
 class PeakComparisonTest(unittest.TestCase):
@@ -52,6 +52,31 @@ class PeakComparisonTest(unittest.TestCase):
                 out.write("a\t10\t9\n")
             with self.assertRaisesRegex(ValueError, r":4: invalid BED interval"):
                 load_peaks(path)
+
+    def test_summit_matches_are_one_to_one(self):
+        a = [("a", 101), ("a", 101), ("b", 80), ("a", 300)]
+        b = [("a", 51), ("a", 101), ("c", 80), ("a", 249)]
+        result = summit_concordance(a, b)
+        self.assertEqual(result["exact_summits"], 1)
+        self.assertEqual(result["top_summits_within_50bp"], 2)
+        self.assertEqual(summit_concordance(a, b, 1)["top_exact_summits"], 0)
+        self.assertEqual(summit_concordance(a, b[1:])["top_summits_within_50bp"], 1)
+        self.assertEqual(summit_concordance([], b)["top_gpu"], 0)
+        with self.assertRaises(ValueError):
+            summit_concordance(a, b, 0)
+
+    def test_narrowpeak_summit_ranking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calls.narrowPeak.gz"
+            with gzip.open(path, "wt") as out:
+                for score, offset in [(3, 4), (8, 6), (8, 0), (10, -1)]:
+                    out.write(f"a\t10\t17\tname\t0\t.\t1\t{score}\t2\t{offset}\n")
+            self.assertEqual(load_summits(path), [("a", 16), ("a", 10), ("a", 14)])
+            for score, offset in [(2, 7), (2, -2), ("nan", 0), (-1, 4)]:
+                with gzip.open(path, "wt") as out:
+                    out.write(f"a\t10\t17\tname\t0\t.\t1\t{score}\t2\t{offset}\n")
+                with self.assertRaisesRegex(ValueError, r":1: invalid narrowPeak"):
+                    load_summits(path)
 
 
 if __name__ == "__main__":

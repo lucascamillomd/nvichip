@@ -6,12 +6,12 @@ We tested two mouse libraries on an RTX 4090 (24 GB) and a Core i9-14900KF (24 c
 
 | Input and mode | nvichip peaks only | nvichip with QC | CPU with QC | Speedup with QC | Using earlier CPU stages¹ |
 |---|---:|---:|---:|---:|---:|
-| Single-end, default | 4.53 s | 4.70 s | 507.493 s | 108.1× | 107.3× |
-| Paired-end, default | 12.90 s | 13.05 s | 1,398.753 s | 107.2× | 105.6× |
+| Single-end, default | 3.74 s | 3.70 s | 507.493 s | 137.2× | 136.2× |
+| Paired-end, default | 5.89 s | 5.92 s | 1,398.753 s | 236.3× | 232.7× |
 
 ¹ The last column divides the [CPU time through peak calling](#inputs-and-reference-settings) by the nvichip time with QC. The speedup column includes the CPU's separate QC stage. We checked the paired-end peak-calling log and corrected its time from 97.113 to 97.123 s.
 
-The [16 runs](docs/qc-runs.csv) alternate peaks alone and peaks with QC. Each time is the median of four fresh processes, reversing the order each round. Files may have been in the OS cache. Starting GPU load ranged from 49% to 97%. We built with HTSlib 1.20 and libdeflate 1.22. Paired runs used `--very-sensitive -p 14`. See the [separate refinement comparison](#paired-end-refinement) for the optional Bowtie2 pass.
+The [16 runs](docs/qc-runs.csv) alternate peaks alone and peaks with QC. Each time is the median of four fresh processes, reversing the order each round. Files may have been in the OS cache. Starting GPU load ranged from 0% to 38%. We built with HTSlib 1.20 and libdeflate 1.22. Paired runs used `--very-sensitive -p 14`. The small differences between peaks alone and peaks with QC fall within run-to-run variation. See the [separate refinement comparison](#paired-end-refinement) for the optional Bowtie2 pass.
 
 The default `run` writes peaks, `metrics.json`, `per_peak_counts.tsv` and any masked peaks. It reports alignment rate, usable and duplicate counts, library complexity (NRF, PBC1 and PBC2), peak counts, fraction of reads in peaks (FRiP) and strand correlation for the single-end sample. It writes no SAM or BAM. All eight runs for each library produced identical retained peak files. Per-peak counts and non-timing QC fields matched across the four QC runs.
 
@@ -23,6 +23,41 @@ The CPU comparison uses one recorded Tree of Life Clock (ToLC) workflow per libr
 | Paired-end | 0.0462% | 0.0449% | 31 | 31 |
 
 The paired sample falls below ToLC's relaxed FRiP threshold of 0.1% and its embedding minimum of 200 peaks in both workflows. Agreement on these 31 peaks says little about other libraries.
+
+### Comparing revisions
+
+The previous benchmark measured 4.70 s for single reads and 13.05 s for pairs with QC. Starting GPU load then ranged from 49% to 97%. To compare the code on the same machine under similar load, we [alternated the previous and current builds](docs/revision-runs.csv). Each round ran both builds with QC, reversing the order each round. The last column takes the median of the percentage changes within rounds. Timing varied more than the typical improvement.
+
+| Library | Rounds | `4eddc26` median | Current median | Time change within rounds |
+|---|---:|---:|---:|---:|
+| Single-end | 4 | 3.783 s | 3.745 s | −1.9% |
+| Paired-end | 8 | 6.386 s | 6.309 s | −1.1% |
+
+The GPU now splits the two bits of each indexed base into separate bit planes at load time. This keeps the original Bowtie2 files intact and lets the seed search and lookup-table builder share a population-count routine. On the first three million mouse pairs, median GPU time for exact matching, seed search and candidate enumeration together fell from 516 to 486 ms in four alternating runs per build. This measurement excludes index loading and the rest of the workflow.
+
+## Paired-end H3K27ac replicates
+
+We also compared four 2×49 bp libraries from adult male fly heads (GSE210427). We sampled 10 million raw pairs per library with seed 42. All eight gzipped FASTQ files after fastp trimming matched the archived ToLC inputs by SHA-256. Both workflows used the same fly reference (GCA_000001215.4), nuclear contigs, effective genome size of 142,553,500, `--very-sensitive`, duplicate removal, MAPQ ≥30 and q ≤0.01. Neither used a mask or control. We used these libraries during development.
+
+| Adult day and replicate | Run | Trimmed pairs | nvichip / ToLC peaks | Base-pair Jaccard | Exact intervals | Exact top 1,000 summits |
+|---|---|---:|---:|---:|---:|---:|
+| 10, first | SRR20789460 | 9,941,265 | 16,429 / 16,431 | 99.832% | 16,207 | 998 |
+| 10, second | SRR20789459 | 9,950,438 | 31,460 / 31,457 | 99.887% | 31,153 | 999 |
+| 50, first | SRR20789458 | 9,956,010 | 16,690 / 16,689 | 99.801% | 16,463 | 995 |
+| 50, second | SRR20789457 | 9,955,734 | 29,662 / 29,661 | 99.895% | 29,348 | 998 |
+
+Across the four libraries, nvichip matched 93,171 of 94,238 reference intervals and 93,922 summit positions exactly. The previous build (`4eddc26`) matched 93,198 intervals and 93,948 summits. We ranked each file independently by decreasing narrowPeak column 8, keeping file order for ties. Of 4,000 top summits, 3,990 matched exactly and 3,994 were within 50 bp. [All comparisons](docs/replicate-checks.csv) count each summit at most once per file.
+
+### Agreement between biological replicates
+
+Here we compared the two replicates at each age within each workflow. The last two columns count one-to-one matches within 50 bp among each replicate's top 1,000 summits. The 50 bp distance is a descriptive tolerance.
+
+| Adult day | ToLC Jaccard | nvichip Jaccard | ToLC matches | nvichip matches |
+|---|---:|---:|---:|---:|
+| 10 | 30.883% | 30.883% | 572 | 573 |
+| 50 | 34.957% | 34.971% | 576 | 578 |
+
+Differences between replicates were much larger than differences between workflows on the same reads. Two replicate pairs cannot establish a biological accuracy advantage.
 
 ## Earlier peaks-only benchmarks
 
@@ -86,14 +121,14 @@ The paired run retained 6,061,418 GPU fragments and 6,040,567 CPU fragments. Eve
 
 ## Paired-end refinement
 
-[Refinement](docs/usage.md#refine-paired-end-peaks) is optional. Bowtie2 2.5.5 realigned every mapped pair overlapping the padded preliminary peaks, including weak placements and duplicates. The 10 kb local background window added 5 kb on each side. This covered 999,696 of 9,442,493 pairs (10.59%). Unmapped pairs and pairs placed outside those regions stayed unchanged. The reference peaks were used only for evaluation.
+[Refinement](docs/usage.md#refine-paired-end-peaks) is optional. Bowtie2 2.5.5 realigned every mapped pair overlapping the padded preliminary peaks, including weak placements and duplicates. The 10 kb local background window added 5 kb on each side. This covered 999,690 of 9,442,493 pairs (10.59%). Unmapped pairs and pairs placed outside those regions stayed unchanged. The reference peaks were used only for evaluation.
 
 | Mode | Peaks and QC | CPU / nvichip | Filtered pairs | Shared / union bases | Jaccard | FRiP |
 |---|---:|---:|---:|---:|---:|---:|
-| Default | 12.99 s | 107.7× | 6,061,923 | 11,552 / 11,741 | 98.39% | 0.0449% |
-| `--refine-peaks` | 197.48 s | 7.1× | 6,061,867 | 11,683 / 11,699 | 99.86% | 0.0461% |
+| Default | 5.89 s | 237.3× | 6,072,099 | 11,508 / 11,737 | 98.05% | 0.0449% |
+| `--refine-peaks` | 196.24 s | 7.1× | 6,072,025 | 11,683 / 11,699 | 99.86% | 0.0461% |
 
-These [two runs](docs/refinement-runs.csv) used the same trimmed SRR6267315 files, `--very-sensitive -p 14` and the 1,398.753 s CPU comparison through QC. We timed each mode once in this session. GPU load was 70% before the default run and 93% before refinement. The second pass took 184.35 s.
+These [two runs](docs/refinement-runs.csv) used the same trimmed SRR6267315 files, `--very-sensitive -p 14` and the 1,398.753 s CPU comparison through QC. We timed each mode once in this session. GPU load was 0% before both runs. The second pass took 190.27 s.
 
 ### What a boundary difference changes
 
@@ -101,10 +136,12 @@ Both modes found all 31 reference peaks, with one overlapping call per reference
 
 | Mode | Exact intervals | Ends within 1 bp | Mean shift | Max shift | Exact summits | Same fragment count |
 |---|---:|---:|---:|---:|---:|---:|
-| Default | 15/31 | 43/62 | 3.05 bp | 36 bp | 26/31 | 17/31 |
+| Default | 14/31 | 41/62 | 3.69 bp | 43 bp | 24/31 | 18/31 |
 | `--refine-peaks` | 27/31 | 58/62 | 0.26 bp | 6 bp | 29/31 | 24/31 |
 
-The median reference peak spanned 296 bp. By default, 36 of 62 boundaries matched exactly and 52 were within 5 bp. Of the 16 intervals with different boundaries, 11 kept the same summit. The other five summits moved 33, 103, 123, 155 and 475 bp. In the largest case the edges moved at most 7 bp. Both remaining summit differences after refinement (40 and 103 bp) occurred in intervals with exact boundaries.
+The median reference peak spanned 296 bp. By default, 35 of 62 boundaries matched exactly and 51 were within 5 bp. Of the 17 intervals with different boundaries, 10 kept the same summit. The seven summit shifts measured 23, 33, 35, 103, 123, 155 and 475 bp. In the largest case the edges moved at most 7 bp. Both remaining summit differences after refinement (40 and 103 bp) occurred in intervals with exact boundaries.
+
+The previous default (`4eddc26`) matched 15 intervals and 26 summits at 98.39% Jaccard. On this library the new confidence rules moved the default slightly further from the CPU calls. The refined calls still matched 27 intervals and 29 summits.
 
 ToLC centers a 1,152 bp sequence window on each narrow-peak summit. A boundary shift alone leaves that window unchanged. A summit shift can change the input sequence. Per-peak counts also depend on which fragments passed the filters. The paired library had too few peaks to enter embedding. In the larger single-end sample, 993 of the 1,000 highest-ranked summit coordinates were shared when ranking by narrowPeak column 8 and breaking ties by row order. Neither comparison measures downstream prediction accuracy.
 
@@ -114,31 +151,42 @@ The [simulation](tests/check_pair_origins.py) scores each aligner against the or
 
 In repeats, one mate can have too many exact matches for nvichip to check them all. On a perfect tie the search now starts from the other mate and checks additional perfect placements for competing pairs. If both lists are incomplete, a perfect pair receives MAPQ 1.
 
-After development we tested [six fresh sets of 100,000 pairs](docs/pair-origins.csv), three for each read length. Each aligner saw the same reads in the same order. The prior build used the search from `b0f8df6`.
+We chose the [paired confidence rules](docs/usage.md#mapping-differences) before running [six fresh sets of 100,000 pairs](docs/pair-origins.csv), three for each read length. Each aligner saw the same reads in the same order. The prior build was `4eddc26`.
 
 | Test | Aligner | Correct pairs retained | Incorrect pairs retained | Rejected or unmapped |
 |---|---|---:|---:|---:|
-| 2×150 bp | nvichip, prior | 253,305 | 8 | 46,687 |
-| | nvichip, current | 253,322 | 4 | 46,674 |
-| | Bowtie2 2.5.5 | 252,534 | 0 | 47,466 |
-| 2×50 bp | nvichip, prior | 258,977 | 339 | 40,684 |
-| | nvichip, current | 259,005 | 213 | 40,782 |
-| | Bowtie2 2.5.5 | 257,315 | 214 | 42,471 |
+| 2×150 bp | nvichip, prior | 253,084 | 3 | 46,913 |
+| | nvichip, current | 254,606 | 3 | 45,391 |
+| | Bowtie2 2.5.5 | 252,284 | 0 | 47,716 |
+| 2×50 bp | nvichip, prior | 259,150 | 222 | 40,628 |
+| | nvichip, current | 258,802 | 64 | 41,134 |
+| | Bowtie2 2.5.5 | 257,431 | 207 | 42,362 |
 
-Across 600,000 pairs the update reduced incorrect placements from 347 to 217 and retained 45 more correct pairs. Compared with Bowtie2, nvichip retained 2,478 more correct pairs and three more incorrect ones. The difference in errors is too small to establish a precision advantage for either aligner. This test uses one MAPQ cutoff and includes no indels, sample-specific variants or ChIP enrichment. It cannot establish which method gives better biological peaks.
+Across 600,000 pairs, nvichip retained 3,693 more correct placements and 140 fewer incorrect placements than Bowtie2. The effect depended on read length. Relative to the previous build, nvichip retained 1,522 more correct long pairs with the same three errors. For short pairs it avoided 158 errors at the cost of rejecting 348 more correct placements. The simulation uses one MAPQ cutoff and includes no indels, sample-specific variants or ChIP enrichment. It cannot establish which method gives better biological peaks.
 
 To repeat this check, install `pysam` and supply a FASTA with its `.fai` and matching Bowtie2 index. Add `--prior-binary /path/to/older/nvichip` to include another nvichip build.
 
 ```bash
-for seed in 20261220 20261221 20261222; do
+for seed in 20261230 20261231 20261232; do
   python3 tests/check_pair_origins.py --fasta genome.fa -x index/genome --seed "$seed" --read-length 150
   python3 tests/check_pair_origins.py --fasta genome.fa -x index/genome --seed "$((seed + 3))" --read-length 50
 done
 ```
 
+### Varying base quality
+
+For a [second simulation](docs/quality-profiles.csv) we drew two more sets of 100,000 fragments from the same mouse genome. We took the first 100,000 sufficiently long pairs of quality strings from each trimmed library, including the fly sample. Only the quality strings came from real reads. Each base had an independent substitution probability of 10<sup>−Q/10</sup> for its Phred score Q.
+
+| Quality source | Read length | Prior correct / wrong | Current correct / wrong | Bowtie2 correct / wrong |
+|---|---|---:|---:|---:|
+| SRR6267315 | 2×150 bp | 88,008 / 1 | 88,259 / 1 | 87,784 / 0 |
+| SRR20789460 | 2×49 bp | 88,286 / 33 | 88,307 / 24 | 87,944 / 34 |
+
+Here both read lengths gained correct placements over the previous build. The difference in retained errors for short pairs was smaller than in the constant-quality test. To repeat, add `--quality-fastq R1.fastq.gz R2.fastq.gz` and set `--read-length` and `--seed` from the CSV.
+
 ## Paired alignment on real reads
 
-On the first 200,000 trimmed pairs from SRR6267315, nvichip and Bowtie2 2.5.5 agreed on 99.40% of filter decisions. Only nvichip accepted 888 pairs and only Bowtie2 accepted 318. Of the 148,437 pairs both accepted, 148,435 matched in position and strand and 148,334 also matched in CIGAR. We used the settings and MAPQ cutoff above with `-u 200000` and [compared primary records](tests/compare_pairs.py) by read name and input order.
+On the first 200,000 trimmed pairs from SRR6267315, nvichip and Bowtie2 2.5.5 agreed on 99.32% of filter decisions, down from 99.40% with `4eddc26`. Only nvichip accepted 1,089 pairs and only Bowtie2 accepted 276. Of the 148,479 pairs both accepted, 148,477 matched in position and strand and 148,376 also matched in CIGAR. We used the settings and MAPQ cutoff above with `-u 200000` and [compared primary records](tests/compare_pairs.py) by read name and input order.
 
 ### Earlier paired comparisons
 
@@ -202,14 +250,14 @@ make -j4 test
 python3 tests/align_regression.py
 ```
 
-To compare your own libraries, match the reference index, contigs, duplicate policy, effective genome size, mask and cutoffs. Replace the example paths and genome size. Run each timing in a fresh directory without `--profile` or alignment exports. For the QC comparison, omit `--peaks-only` and repeat the paired command with `--refine-peaks`. The [peak comparison](tests/compare_peaks.py) reads plain or gzipped narrowPeak, broadPeak and BED files.
+To compare your own libraries, match the reference index, contigs, duplicate policy, effective genome size, mask and cutoffs. Replace the example paths and genome size. Run each timing in a fresh directory without `--profile` or alignment exports. For the QC comparison, omit `--peaks-only` and repeat the paired command with `--refine-peaks`. The [peak comparison](tests/compare_peaks.py) reads plain or gzipped narrowPeak, broadPeak and BED files. Use `--summits` with narrowPeak files to compare exact positions and the top 1,000 summits. It skips missing summits (offset −1). Use `--top N` to change the rank cutoff.
 
 ```bash
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -U reads.fq.gz \
   --calling-contigs contigs.txt -g 2654605484 --mask mask.bed.gz --peaks-only -o single
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -1 r1.fq.gz -2 r2.fq.gz \
   --very-sensitive -p 14 --calling-contigs contigs.txt -g 2654605484 --peaks-only -o paired
-python3 tests/compare_peaks.py paired/peaks.narrowPeak reference/peaks.narrowPeak
+python3 tests/compare_peaks.py paired/peaks.narrowPeak reference/peaks.narrowPeak --summits
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -1 r1.fq.gz -2 r2.fq.gz \
   --very-sensitive -p 14 --calling-contigs contigs.txt -g 2654605484 --peaks-only --refine-peaks -o refined
 python3 tests/compare_peaks.py refined/peaks.narrowPeak reference/peaks.narrowPeak

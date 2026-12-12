@@ -20,7 +20,7 @@ static_assert(sizeof(RefSegment) == 16, "RefSegment must be 16 bytes");
 
 // POD device view passed by value to CUDA kernels
 struct Bt2IndexDeviceView {
-    const uint32_t* ebwt;           // 16 uint32 per side (48B BWT + 16B Occ checkpoints)
+    const uint32_t* ebwt;           // Six pairs of bit planes + four cumulative checkpoints per side
     const uint32_t* offs;           // Sampled SA offsets (.2.bt2), stride = (1 << off_rate)
     const uint8_t*  ref4;           // 2-bit packed unambiguous genome (.4.bt2), LSB-first
     const uint32_t* kmer_lo;        // 12-mer lookup table [lo, hi) (4^12 entries)
@@ -30,7 +30,6 @@ struct Bt2IndexDeviceView {
     const uint32_t* contig_seg_end; // [n_contigs] end index (exclusive) in segments
     const uint32_t* contig_lengths; // [n_contigs] full contig lengths including Ns
 
-    uint32_t fchr[5];
     uint32_t z_off;
     uint32_t length;                // Unambiguous genome length
     uint32_t bwt_len;               // length + 1
