@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from compare_peaks import interval_jaccard_and_overlap, load_peaks
+from compare_peaks import interval_jaccard_and_overlap, load_peaks, peak_summary
 
 
 class PeakComparisonTest(unittest.TestCase):
@@ -21,8 +21,18 @@ class PeakComparisonTest(unittest.TestCase):
         self.assertEqual(result["peak_recall_vs_ref"], 0.3333)
 
     def test_empty_files(self):
-        self.assertEqual(interval_jaccard_and_overlap([], [])["bp_jaccard"], 1)
-        self.assertEqual(interval_jaccard_and_overlap([("a", 0, 3)], [])["bp_jaccard"], 0)
+        empty = interval_jaccard_and_overlap([], [])
+        self.assertIsNone(empty["bp_jaccard"])
+        self.assertIsNone(empty["peak_precision_vs_ref"])
+        self.assertIsNone(empty["peak_recall_vs_ref"])
+        self.assertEqual(peak_summary(empty).count("n/a"), 3)
+        candidate_only = interval_jaccard_and_overlap([("a", 0, 3)], [])
+        self.assertEqual(candidate_only["bp_jaccard"], 0)
+        self.assertEqual(candidate_only["peak_precision_vs_ref"], 0)
+        self.assertIsNone(candidate_only["peak_recall_vs_ref"])
+        reference_only = interval_jaccard_and_overlap([], [("a", 0, 3)])
+        self.assertIsNone(reference_only["peak_precision_vs_ref"])
+        self.assertEqual(reference_only["peak_recall_vs_ref"], 0)
 
     def test_gzip_and_invalid_coordinates(self):
         with tempfile.TemporaryDirectory() as directory:

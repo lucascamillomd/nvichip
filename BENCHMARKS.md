@@ -44,7 +44,7 @@ Both runs used the same nuclear contig list, effective genome size of 2,654,605,
 
 ### What matched
 
-Base-pair Jaccard divides the intersection of covered bases by their union. The calculation merges overlaps on each contig first. An exact interval has the same contig, start and end. Precision is the share of GPU peaks that overlap a reference peak by at least one base. Recall is the share of reference peaks that overlap a GPU peak.
+Base-pair Jaccard divides the intersection of covered bases by their union. The calculation merges overlaps on each contig first. An exact interval has the same contig, start and end. Precision is the share of GPU peaks that overlap a reference peak by at least one base. Recall is the share of reference peaks that overlap a GPU peak. The comparison script reports `null` for a zero denominator, including Jaccard when both files are empty.
 
 | Input | GPU peaks | CPU peaks | Exact intervals | Precision | Recall | Shared bases | Union bases |
 |---|---:|---:|---:|---:|---:|---:|---:|

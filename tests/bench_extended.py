@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 import validate_and_bench as vb
+from compare_peaks import peak_summary
 
 
 def bench_mouse_pe():
@@ -45,7 +46,7 @@ def bench_mouse_pe():
         print(f"  CPU Full: {t_cpu:.2f}s (BT2-12T={t_bt2:.2f}s + BAM/dedup={t_bam:.2f}s + MACS3={t_macs:.2f}s)")
         print(f"  GPU Wall: {t_gpu:.2f}s (idx={m['timing']['index_load_s']:.2f}s, align={m['alignment']['elapsed_s']:.2f}s, dedup={m['filter']['elapsed_s']:.2f}s, peaks={m['peaks']['elapsed_s']:.2f}s)")
         print(f"  Workflow speedup including index loading: {t_cpu / t_gpu:.1f}x")
-        print(f"  Peaks vs CPU: GPU={ov['n_gpu']} vs CPU={ov['n_ref']} | bp-Jaccard={ov['bp_jaccard']:.4f} | Recall={ov['peak_recall_vs_ref']:.4f}")
+        print(f"  Peaks vs CPU: {peak_summary(ov)}")
 
 
 def bench_zebrafish_repeat_h3k9me3():
@@ -84,7 +85,7 @@ def bench_zebrafish_repeat_h3k9me3():
         print(f"  GPU Wall: {t_gpu:.2f}s (idx={m['timing']['index_load_s']:.2f}s, align={m['alignment']['elapsed_s']:.2f}s, dedup={m['filter']['elapsed_s']:.2f}s, peaks={m['peaks']['elapsed_s']:.2f}s)")
         print(f"  Workflow speedup including index loading: {t_cpu / t_gpu:.1f}x")
         print(f"  Multi-exact fast-path hits: {m['alignment']['multi_exact_fast']} ({100*m['alignment']['multi_exact_fast']/max(1,m['alignment']['input_fragments']):.1f}%)")
-        print(f"  Broad Peaks vs CPU: GPU={ov['n_gpu']} vs CPU={ov['n_ref']} | bp-Jaccard={ov['bp_jaccard']:.4f} | Recall={ov['peak_recall_vs_ref']:.4f}")
+        print(f"  Broad Peaks vs CPU: {peak_summary(ov)}")
 
 
 def bench_matched_control_and_batch():
@@ -123,7 +124,7 @@ def bench_matched_control_and_batch():
             vb.load_peaks(td / "gpu_out/peaks.narrowPeak"),
             vb.load_peaks(td / "cpu_macs/peaks_peaks.narrowPeak"),
         )
-        print(f"  Matched-Control Peaks vs CPU BT2+MACS3 -c: GPU={ov['n_gpu']} vs CPU={ov['n_ref']} | bp-Jaccard={ov['bp_jaccard']:.4f} | Recall={ov['peak_recall_vs_ref']:.4f} | Prec={ov['peak_precision_vs_ref']:.4f}")
+        print(f"  Matched-Control Peaks vs CPU BT2+MACS3 -c: {peak_summary(ov)}")
         t_cpu = t_bt2_ip + t_bt2_c + t_ip_bam + t_ctrl_bam + t_macs
         print(f"  Workflow time including both BAM filters: CPU={t_cpu:.2f}s GPU={t_gpu:.2f}s")
 

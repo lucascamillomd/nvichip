@@ -51,7 +51,10 @@ def _hits(queries, merged):
 
 
 def interval_jaccard_and_overlap(a, b):
-    """Use merged coverage for Jaccard and original rows for interval counts."""
+    """Use merged coverage for Jaccard and original rows for interval counts.
+
+    A missing denominator means that the metric is undefined.
+    """
     by_a, by_b = defaultdict(list), defaultdict(list)
     for chrom, start, end in a:
         by_a[chrom].append((start, end))
@@ -82,10 +85,21 @@ def interval_jaccard_and_overlap(a, b):
         "exact_intervals": sum((Counter(a) & Counter(b)).values()),
         "intersection_bp": intersection,
         "union_bp": union,
-        "bp_jaccard": intersection / union if union else 1.0,
-        "peak_precision_vs_ref": round(hits_a / len(a), 4) if a else 1.0,
-        "peak_recall_vs_ref": round(hits_b / len(b), 4) if b else 1.0,
+        "bp_jaccard": intersection / union if union else None,
+        "peak_precision_vs_ref": round(hits_a / len(a), 4) if a else None,
+        "peak_recall_vs_ref": round(hits_b / len(b), 4) if b else None,
     }
+
+
+def format_ratio(value):
+    return "n/a" if value is None else f"{value:.4f}"
+
+
+def peak_summary(result):
+    return (f"GPU={result['n_gpu']} vs reference={result['n_ref']} | "
+            f"bp-Jaccard={format_ratio(result['bp_jaccard'])} | "
+            f"Recall={format_ratio(result['peak_recall_vs_ref'])} | "
+            f"Precision={format_ratio(result['peak_precision_vs_ref'])}")
 
 
 if __name__ == "__main__":

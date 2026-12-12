@@ -16,7 +16,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from compare_peaks import interval_jaccard_and_overlap, load_peaks
+from compare_peaks import format_ratio, interval_jaccard_and_overlap, load_peaks, peak_summary
 
 TOLC_ROOT = Path(os.getenv("TOLC_ROOT", Path.home() / "tree-of-life-clock"))
 MACS3_BIN = TOLC_ROOT / ".venv/bin/macs3"
@@ -182,7 +182,7 @@ def test_real_tolc_macs3(strict=False):
                 print(f"    Matching retained peak counts (total and duplicate): {same} / {total}")
             if strict and (not matches or not counts.exists()):
                 failed.append(c["lib"])
-            print(f"    Peaks: GPU={ov['n_gpu']} vs MACS3={ov['n_ref']} | bp-Jaccard={ov['bp_jaccard']:.4f} | Recall={ov['peak_recall_vs_ref']:.4f} | Precision={ov['peak_precision_vs_ref']:.4f}")
+            print(f"    Peaks: {peak_summary(ov)}")
 
     if failed:
         raise SystemExit("Missing inputs or mismatched peak rows/counts: " + ", ".join(failed))
@@ -522,7 +522,7 @@ def test_end_to_end_benchmarks(scale=1.0):
         print(f"    Mapped: GPU={cmp['gpu_mapped_pct']}% vs Bowtie2={cmp['bt2_mapped_pct']}%")
         print(f"    Coord Agreement: MAPQ>=30 exact={cmp['hi_mapq_coord_exact_pct']}% (all mapped incl. multi-hits={cmp['coord_exact_pct']}%)")
         print(f"    MAPQ>=30 vs Bowtie2: agreement={cmp['mapq30_agreement_pct']}% (recall={cmp['mapq30_recall_vs_bt2_pct']}%, prec={cmp['mapq30_precision_vs_bt2_pct']}%)")
-        print(f"    Simulated {len(gt_peaks)} H3K27ac peaks: {gt_ov['n_gpu']} called, recall={gt_ov['peak_recall_vs_ref']:.3f}, prec={gt_ov['peak_precision_vs_ref']:.3f}")
+        print(f"    Simulated {len(gt_peaks)} H3K27ac peaks: {gt_ov['n_gpu']} called, recall={format_ratio(gt_ov['peak_recall_vs_ref'])}, prec={format_ratio(gt_ov['peak_precision_vs_ref'])}")
         print(f"    Timings ({cmp['n_reads']:,} reads): Bowtie2-12T={t_bt2:.2f}s vs nvichip end-to-end={t_gpu:.2f}s")
 
     # Mouse GRCm39 benchmarks across library layouts and peak models.
@@ -615,8 +615,8 @@ def test_end_to_end_benchmarks(scale=1.0):
             print(f"    CPU: Bowtie2-12T={t_bt2:.2f}s + BAM/dedup={t_bam_cpu:.2f}s + MACS3={t_macs_cpu:.2f}s | Total={t_cpu_full:.2f}s")
             print(f"    GPU: nvichip wall={t_gpu_wall:.2f}s (idx={m['timing']['index_load_s']:.2f}s, align={m['alignment']['elapsed_s']:.2f}s, dedup={m['filter']['elapsed_s']:.2f}s, spp={m['spp']['elapsed_s']:.2f}s, peaks={m['peaks']['elapsed_s']:.2f}s)")
             print(f"    Workflow speedup including index loading: {t_cpu_full / t_gpu_wall:.1f}x")
-            print(f"    Peaks vs CPU BT2+MACS3: GPU={vs_cpu['n_gpu']} vs CPU={vs_cpu['n_ref']} | bp-Jaccard={vs_cpu['bp_jaccard']:.4f} | Recall={vs_cpu['peak_recall_vs_ref']:.4f} | Prec={vs_cpu['peak_precision_vs_ref']:.4f}")
-            print(f"    Aln rate={m['alignment']['alignment_rate_pct']:.2f}% | usable={m['filter']['usable']} | GT recall={gt_ov['peak_recall_vs_ref']:.3f} | FRiP={m['peaks']['frip']:.3f}")
+            print(f"    Peaks vs CPU BT2+MACS3: {peak_summary(vs_cpu)}")
+            print(f"    Aln rate={m['alignment']['alignment_rate_pct']:.2f}% | usable={m['filter']['usable']} | GT recall={format_ratio(gt_ov['peak_recall_vs_ref'])} | FRiP={m['peaks']['frip']:.3f}")
 
 
 if __name__ == "__main__":
