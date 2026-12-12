@@ -2,33 +2,35 @@
 
 ## FASTQ to peaks
 
-We built commit `7fbed24` from a public clone with Ubuntu 22.04 libraries. We compared it with a recorded Bowtie2, samtools and MACS3 workflow on two mouse libraries used in development. These comparisons measure agreement on those inputs. They do not establish biological accuracy or predict a speedup on another machine.
+We tested two mouse libraries used in development. Both nvichip binaries came from public checkouts built with Ubuntu 22.04 libraries for the same RTX 4090. We alternated the builds and reversed their order each round. Each GPU column gives the median of four runs.
 
-| Trimmed input | CPU wall time | Three GPU runs in seconds | GPU median | Speedup | Peak Jaccard |
-|---|---:|---|---:|---:|---:|
-| 29,291,220 single-end reads | 503.812 s | 5.85, 5.67, 7.80 | 5.85 s | 86.1× | 99.79% |
-| 9,442,493 read pairs | 1,377.703 s | 10.28, 10.94, 12.66 | 10.94 s | 125.9× | 98.47% |
+| Input | CPU workflow | Earlier `7fbed24` | Reviewed `7cd8114` | CPU / reviewed | Peak Jaccard |
+|---|---:|---:|---:|---:|---:|
+| 29,291,220 single-end reads | 503.812 s | 5.813 s | 5.958 s | 84.6× | 99.79% |
+| 9,442,493 read pairs | 1,377.703 s | 19.522 s | 19.665 s | 70.1× | 98.38% |
 
-We used a Core i9-14900KF and a shared RTX 4090. Each GPU run started a fresh process, loaded the GRCm39 index, decoded gzipped FASTQ, aligned reads, marked duplicates, filtered fragments, estimated single-end length when needed, called peaks and wrote the retained file. Files could be in the OS cache. All three repeats produced identical peak files per input. We also checked the retained file against a full run with quality metrics.
+Median wall time rose 2.5% for single-end reads and 0.7% for pairs. Variation between runs exceeded both differences. GPU utilization was 93% to 100% immediately before launch.
 
-The speedup divides one recorded CPU workflow time by the median GPU time. The CPU workflow wrote intermediate alignments and quality reports and included container overhead. The GPU used `run --peaks-only` and kept fragments in memory. Both timings exclude downloads, raw read selection, trimming and index construction. These ratios apply to the workflows as run. They do not measure an isolated alignment or peak calling kernel.
+The [16 timed runs](docs/benchmark-runs.csv) include execution order, wall time, stage times, starting GPU load and SHA-256 hashes of the peak files. Input decoding overlaps index loading and alignment, so the stage times do not add up to wall time.
 
-### Other builds and GPU load
+Each GPU run started a fresh process, loaded the GRCm39 index, decoded gzipped FASTQ, aligned reads, marked duplicates, filtered fragments, estimated single-end fragment length when needed and wrote peaks. Files could be in the OS cache. For each input, all four reviewed runs produced the same peak file as a separate run with quality reports.
 
-GPU utilization immediately before the six launches above ranged from 1% to 69%. In an earlier development build, single-end runs took 4.51, 4.45 and 4.45 s (median speedup 113.2×). Paired runs took 6.33, 6.27 and 6.16 s (219.7×). All six peak files from the public checkout matched the development files byte for byte.
+Speedup divides one recorded CPU workflow time on a Core i9-14900KF by the reviewed GPU median. The CPU workflow wrote intermediate alignments and quality reports and included container overhead. The GPU used `run --peaks-only` and kept fragments in memory. Both timings exclude downloads, raw read selection, trimming and index construction. These comparisons measure whole workflows. They do not establish biological accuracy or predict performance on another machine.
 
-On the first public build, `09e5ec9`, we alternated peak-only runs with runs that also produced overlap counts, strand correlation diagnostics when applicable and quality metrics. All twelve outputs matched the corresponding retained peak file. GPU utilization immediately before nine of these twelve launches was at least 97%. Machine load and build dependencies varied across series, so the timings cannot isolate the effect of code changes.
+### Why earlier times differed
 
-| Input and output | Times in seconds | Median | CPU time divided by median |
-|---|---|---:|---:|
-| Single-end, peaks only | 4.81, 4.69, 4.74 | 4.74 s | 106.3× |
-| Single-end, counts and quality reports | 6.25, 6.42, 6.41 | 6.41 s | 78.6× |
-| Paired-end, peaks only | 13.59, 14.80, 14.62 | 14.62 s | 94.2× |
-| Paired-end, counts and quality reports | 14.90, 14.76, 14.93 | 14.90 s | 92.5× |
+For the previous version, separate sessions suggested a large gap between a development build and a public checkout. Both used the same FASTQ decompression library and all 62 GPU functions had identical machine instructions. When we alternated the binaries on the same inputs, the gap largely disappeared.
 
-The full GPU runs still skipped SAM and BAM export. For a library that needs intermediate alignments, time the export with the storage and compression settings you plan to use.
+| Earlier comparison | Single-end median | Paired-end median |
+|---|---:|---:|
+| Development, separate session | 4.45 s | 6.27 s |
+| Public `7fbed24`, separate session | 5.85 s | 10.94 s |
+| Development, eight alternating runs | 5.02 s | 6.56 s |
+| Public `7fbed24`, eight alternating runs | 4.87 s | 6.38 s |
 
-In a separate check, we alternated three peak-only runs of the development build and `09e5ec9` on the same machine. Median times were 4.84 and 4.91 s for single-end reads and 14.64 and 14.56 s for paired reads. All peak intervals matched between builds.
+Every peak file matched between those two builds. Load varied during the tests. For example, the earlier public binary took 5.98 to 7.24 s on pairs during the alternating runs. Use timings from the same session to compare revisions.
+
+The reviewed build reuses the buffers for seed hits and extension jobs during mate rescue. At the default batch of 262,144 pairs with `--very-sensitive`, this saves 120 MiB of GPU allocations relative to `7fbed24`. The total memory requirement also depends on the index, input lengths and library size.
 
 ### Inputs and reference settings
 
@@ -51,15 +53,31 @@ Base-pair Jaccard divides the intersection of covered bases by their union. The 
 | Input | GPU peaks | CPU peaks | Exact intervals | Precision | Recall | Shared bases | Union bases |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Single-end | 30,194 | 30,187 | 29,386 | 99.87% | 99.89% | 14,913,932 | 14,945,176 |
-| Paired-end | 31 | 31 | 15 | 100% | 100% | 11,558 | 11,737 |
+| Paired-end | 31 | 31 | 15 | 100% | 100% | 11,552 | 11,742 |
 
-The paired run retained 6,064,459 GPU fragments and 6,040,567 CPU fragments. All 31 peaks overlapped, but 16 had different boundaries. The paired dataset has too few calls to generalize to other libraries. Check independent libraries and your reference settings before changing a production workflow.
+The paired run retained 6,061,418 GPU fragments and 6,040,567 CPU fragments. Every reference peak overlapped a GPU peak. Sixteen had different boundaries. This library yielded just 31 peaks, so a few bases can shift the score. Compared with `7fbed24`, the new mate search changed five paired intervals. Jaccard fell from 98.47% to 98.38%. The single-end file stayed identical.
+
+### Paired alignment before filtering
+
+We ran Bowtie2 2.5.5 and both nvichip builds on the same 200,000 GRCm39 read pairs. We used `--very-sensitive --no-mixed --no-discordant --reorder -X 500`. Both mates must map as a proper pair with MAPQ at least 30 to pass. We matched primary records by read name and input order before duplicate removal.
+
+| Pair count | Earlier build | Reviewed build |
+|---|---:|---:|
+| Only nvichip passed | 773 | 710 |
+| Only Bowtie2 passed | 248 | 244 |
+| Both passed | 130,852 | 130,856 |
+| Both passed with identical positions and strands | 130,850 | 130,854 |
+| Both passed with identical positions, strands and CIGARs | 130,764 | 130,768 |
+
+The two tools agreed on the filter decision for 99.52% of the 200,000 pairs, up from 99.49%. This includes pairs rejected by both. The search can still miss competing placements in repeats. Better agreement on read filtering does not guarantee closer peak boundaries.
+
+### Paired fragments after filtering
+
+On a separate subset of 1,430,832 pairs from SRR6267315, we used `--sensitive` and compared filtered fragments because the subset yielded only one peak. Fragment Jaccard rose from 99.08% to 99.16%. The reviewed build and the Bowtie2 workflow shared 810,239 of 817,108 distinct fragments. The [fragment comparison](tests/compare_fragments.py) uses contig, start, footprint and first-read strand. It ignores read names and duplicate multiplicity.
 
 ### Earlier measurements
 
 Before the fragment length and paired search changes, the same peak-only tests took 4.73 s and 8.95 s by median. Base-pair Jaccard was 93.34% and 84.05%. The earlier paired run recovered 26 of 31 peaks.
-
-Short runs spend a larger fraction of time loading the index. In an earlier test on 1,430,832 pairs from SRR6267315, the CPU took 164.461 s and the GPU median was 2.03 s. This subset yielded one peak. Its filtered-fragment Jaccard was 99.08% after the paired search changes. The [fragment comparison](tests/compare_fragments.py) uses sets of contig, start, footprint and first-read strand after filtering. It ignores read names and duplicate multiplicity.
 
 ## Single-end fragment length
 
@@ -89,6 +107,8 @@ This check removes alignment and filtering differences. Both callers used the sa
 | Mouse LIB003715 | Paired-end narrow | 174,393 / 174,393 | 172,139 / 172,139 |
 | **Total** | | **348,205 / 348,205** | **344,211 / 344,211** |
 
+We also compared `macs3 callpeak` against MACS3 3.0.4 on 60 synthetic BED and BEDPE cases. They produced identical peak rows on 53 valid cases. Both rejected the other seven for invalid background windows. The cases covered duplicate limits, treatment and control scaling, narrow and broad calls, shifts, gaps and cutoffs.
+
 ## Run the checks
 
 The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. Run them in the repository with Python 3.
@@ -107,8 +127,17 @@ To compare your own libraries, match the reference index, contigs, duplicate pol
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -1 r1.fq.gz -2 r2.fq.gz \
   --very-sensitive --calling-contigs contigs.txt -g 2654605484 --peaks-only -o paired
 python3 tests/compare_peaks.py paired/peaks.narrowPeak reference/peaks.narrowPeak
-python3 tests/bench_revisions.py --baseline /path/to/previous/nvichip --repeats 3 \
+python3 tests/bench_revisions.py --baseline /path/to/previous/nvichip --repeats 4 \
   run -x genome -1 r1.fq.gz -2 r2.fq.gz --very-sensitive --peaks-only
+```
+
+To check mapping quality, keep unmapped pairs and write SAM files in input order. The [pair comparison](tests/compare_pairs.py) reads adjacent primary mates and counts disagreements at the selected threshold.
+
+```bash
+args=(-x genome -1 r1.fq.gz -2 r2.fq.gz --very-sensitive --no-mixed --no-discordant --reorder -X 500)
+bowtie2 "${args[@]}" -p 12 -S reference.sam
+./build/nvichip bowtie2 "${args[@]}" -S candidate.sam
+python3 tests/compare_pairs.py candidate.sam reference.sam --min-mapq 30
 ```
 
 The repository excludes FASTQ, reference indexes and production outputs. The five-library check requires the corresponding Tree of Life cache under `TOLC_ROOT`. Strict mode reports an error if a library is missing or any peak row or retained count differs.

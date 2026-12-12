@@ -27,10 +27,10 @@ The build uses `pkg-config` to find HTSlib and libdeflate. HTSlib enables SAM an
 | `bowtie2` | FASTQ to unfiltered SAM on stdout, or a file with `-S` or `--emit-bam` | Host threads and FASTQ input |
 | `align` | FASTQ to alignment metrics and optional fragment or alignment files | Same as `bowtie2` |
 | `macs3 callpeak` or `callpeak` | Tags or alignments to named peaks, summits for narrow peaks, counts and metrics | Unadjusted p-value or false discovery rate cutoff |
-| `callpeaks` | Filtered fragments to peaks with the same defaults as `run` | Same cutoffs as `callpeak` |
+| `callpeaks` | Filtered fragments to peaks with the same defaults as `run` | Unadjusted p-value or false discovery rate cutoff |
 | `spp` | Single-end fragments to strand correlation and fragment length estimates | Use `-t` for input |
 
-For `run` and `batch`, use `--pvalue` for an unadjusted p-value. The default q-value cutoff is 0.01. The default `--seed` is 42.
+The default q-value cutoff is **0.05** for `macs3 callpeak` and its alias `callpeak`. It is **0.01** for `run`, `batch` and `callpeaks`. To reproduce an earlier `callpeak` run that used the old default, pass `-q 0.01`. For `run` and `batch`, use `--pvalue` for an unadjusted p-value. The default `--seed` is 42.
 
 ## Align reads
 
@@ -47,7 +47,7 @@ The `bowtie2` subcommand is optional when the command starts with alignment opti
 - `-s` skips reads or pairs across lanes. `-u` limits how many to read after skipping. `-5` and `-3` trim the ends of each mate.
 - `--very-fast`, `--fast`, `--sensitive` and `--very-sensitive` select search effort. Append `-local` for local alignment. The default is sensitive end-to-end alignment.
 - `-N`, `-L` and `-i` set seed mismatches, length and spacing. `--score-min`, `--n-ceil`, `--mp`, `--np`, `--ma`, `--rdg`, `--rfg` and `--gbar` control scoring. `--nofw` and `--norc` restrict the strand of the read or first mate.
-- Use `--dovetail`, `--no-overlap` and `--no-contain` to change pair geometry. nvichip reports one placement and supports concordant forward/reverse pairs only.
+- Use `-I` and `-X` to bound fragment length. Use `--dovetail`, `--no-overlap` and `--no-contain` to change pair geometry. These restrictions also apply when a mapped mate guides a search for its partner. nvichip reports one placement and supports concordant forward/reverse pairs only.
 - `--xeq` distinguishes matches and substitutions in CIGAR. Use `--rg-id` with repeated `--rg` fields for a read group. `--no-hd` and `--no-sq` suppress SAM headers or sequence lines. BAM requires a reference dictionary.
 
 ### Mapping differences
@@ -83,7 +83,13 @@ nvichip callpeak -t lane1.bam lane2.bam -f BAM --nomodel --extsize 180 \
 
 Select `-f BAMPE` for paired fragments. It uses one proper first-mate record per pair and absolute template length. `-f BAM` and `-f SAM` use single tags. The reader skips unmapped, secondary, supplementary and QC-failed records. Apply your mapping quality filter before supplying alignments. Pool files after `-t` or `-c` with matching reference dictionaries.
 
-`callpeak` defaults to one copy per position, local background and native paired spans for broad peaks. Use `--keep-dup all` after duplicate removal or `--keep-dup auto` for a limit based on treatment depth. The model for single-end data uses strand correlation. Use `--nomodel --extsize N` for a fixed length. The command writes `NAME_peaks.narrowPeak` or `NAME_peaks.broadPeak`. Some MACS3 formats, model fitting options and auxiliary reports are unavailable.
+`callpeak` defaults to one copy per position, local background and native paired spans for broad peaks. Use `--keep-dup all` after duplicate removal or `--keep-dup auto` for a limit based on treatment depth. The command writes `NAME_peaks.narrowPeak` or `NAME_peaks.broadPeak`.
+
+- For single-end data, `callpeak` estimates fragment length by strand correlation. Use `--nomodel --extsize N` for a fixed length.
+- For paired input, `callpeak` ignores `--tsize`. It sets the default minimum peak length and gap from the mean template length before applying duplicate limits. Control scaling uses the mean after filtering.
+- With a control, each nonzero background window must cover at least the fragment length. When both are enabled, `--llocal` must be at least `--slocal`. Without a control, only `--llocal` sets the local background.
+
+Some MACS3 formats, model fitting options and auxiliary reports are unavailable.
 
 BED input uses zero-based, half-open intervals. Column six gives the strand and defaults to forward when omitted. MACS3-style BEDPE uses **three columns per fragment**, chromosome, start and end. Convert BEDTools mate records first. Specify `-g` for BED inputs. The fallback is the human genome preset `hs`. Other presets are `mm`, `ce` and `dm`.
 

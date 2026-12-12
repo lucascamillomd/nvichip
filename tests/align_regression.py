@@ -15,6 +15,8 @@ import struct
 import subprocess
 import tempfile
 
+from compare_pairs import compare_pairs
+
 
 def rc(sequence):
     return sequence.translate(str.maketrans("ACGT", "TGCA"))[::-1]
@@ -246,6 +248,27 @@ def test_align(binary, docker_image, work):
     assert raw[2][1] == "77" and raw[3][1] == "141"
     for r1, r2 in zip(raw[::2], raw[1::2]):
         assert r1[0] == r2[0] and int(r1[8]) == -int(r2[8])
+
+    # Compare pairs in read order. The lower of the mate MAPQs controls
+    # filtering. A changed CIGAR need not change the reported coordinates.
+    def compare_first_pair(rows):
+        (work / "candidate.sam").write_text("".join("\t".join(row) + "\n" for row in rows))
+        return compare_pairs(work / "candidate.sam", work / "reference.sam")
+
+    first = [row.copy() for row in raw[:2]]
+    (work / "reference.sam").write_text("".join("\t".join(row) + "\n" for row in first))
+    assert compare_first_pair(first[::-1])["same_positions_strands_and_cigars"] == 1
+    first[1][5] = "50="
+    comparison = compare_first_pair(first)
+    assert comparison["same_positions_and_strands"] == 1 and comparison["same_positions_strands_and_cigars"] == 0
+    first[1][4] = "29"
+    assert compare_first_pair(first)["reference_only"] == 1
+    try:
+        compare_first_pair(first[:1])
+    except ValueError as error:
+        assert "missing final mate" in str(error)
+    else:
+        raise AssertionError("Truncated SAM comparison succeeded")
 
     reverse = subprocess.run(paired[:-2] + ["--nofw", "-u1"], cwd=work, check=True, capture_output=True)
     assert [int(row.split(b"\t")[1]) for row in reverse.stdout.splitlines()
