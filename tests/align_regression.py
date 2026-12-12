@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -68,6 +69,71 @@ def read_sam(path):
         score = next((int(t[5:]) for t in others if t.startswith("AS:i:")), None)
         rows[name] = (int(flag), contig, int(pos) - 1, int(mq), score, cigar)
     return rows
+
+
+def test_refinement(binary, work, reference):
+    # The last pair lies outside the preliminary peak's background window.
+    # Keep the original FASTQ comments, skip one pair and trim both reads.
+    starts = [500, *range(300, 360), 300, 13000]
+    for mate in (1, 2):
+        rows = []
+        for i, start in enumerate(starts):
+            seq = reference[start:start+50] if mate == 1 else rc(reference[start+130:start+180])
+            rows.append((f"pair{i}/{mate} {mate}:N:0:ACGT", "C" + seq))
+        fastq(work / f"refine{mate}.fq", rows)
+    args = [binary, "run", "-xref", "-1refine1.fq", "-2refine2.fq", "-s1", "-5", "1",
+            "--very-sensitive", "--batch-size", "17", "--nolambda", "-g", "30000",
+            "--min-length", "30", "-p2"]
+    subprocess.run(args + ["--refine-peaks", "--emit-cgf", "refined.cgf", "-o", "refined"],
+                   cwd=work, check=True)
+    metrics = json.loads((work / "refined/metrics.json").read_text())
+    assert metrics["alignment"]["rechecked_pairs"] == 61
+    assert metrics["filter"]["duplicates"] == 1
+    assert metrics["peaks"]["called"] == 1
+    pairs = read_pairs(work / "refined.cgf")
+    assert set(pairs) == set(starts[1:]) and all(length == 180 for length, mq in pairs.values())
+    subprocess.run(args + ["--refine-peaks=all", "--peaks-only", "-o", "resident-refined"],
+                   cwd=work, check=True)
+    data = (work / "refined/peaks.narrowPeak").read_bytes()
+    assert data and (work / "resident-refined/peaks.narrowPeak").read_bytes() == data
+    assert len(list((work / "resident-refined").iterdir())) == 1
+
+    subprocess.run(args + ["--refine-peaks", "--control-1", "refine1.fq", "--control-2", "refine2.fq",
+                           "-o", "refined-control"], cwd=work, check=True)
+    control = json.loads((work / "refined-control/metrics.json").read_text())
+    assert control["alignment"]["rechecked_control_pairs"] == 61
+    assert control["peaks"]["control_fragments"] == 61
+
+    missing = subprocess.run(args + ["--refine-peaks", "-o", "missing-aligner"], cwd=work,
+                             env={**os.environ, "PATH": str(work)}, capture_output=True)
+    assert missing.returncode != 0 and b"bowtie2 on PATH" in missing.stderr, missing.stderr
+    assert not (work / "missing-aligner/peaks.narrowPeak").exists()
+
+    # A successful child exit with only a SAM header must not publish first-pass peaks.
+    stub = work / "bowtie2"
+    stub.write_text("#!/bin/sh\nwhile [ \"$1\" != '-S' ]; do shift; done\n"
+                    "/bin/cat response.sam > \"$2\"\n")
+    stub.chmod(0o755)
+    response = work / "response.sam"
+    response.write_text("@SQ\tSN:a\tLN:15000\n@SQ\tSN:b\tLN:15000\n")
+    truncated = subprocess.run(args + ["--refine-peaks", "-o", "truncated"], cwd=work,
+                               env={**os.environ, "PATH": str(work)}, capture_output=True)
+    assert truncated.returncode != 0 and b"out-of-order" in truncated.stderr, truncated.stderr
+    assert not (work / "truncated/peaks.narrowPeak").exists()
+
+    # If Bowtie2 rejects every selected pair, only the distant pair should survive.
+    # This verifies that both the exported fragments and peaks use the new placements.
+    with response.open("a") as stream:
+        for i in range(1, len(starts) - 1):
+            for flag in (77, 141):
+                stream.write(f"pair{i}\t{flag}\t*\t0\t0\t*\t*\t0\t0\t*\t*\n")
+    subprocess.run(args + ["--refine-peaks", "-o", "rejected", "--emit-cgf", "rejected.cgf"],
+                   cwd=work, env={**os.environ, "PATH": str(work)}, check=True)
+    rejected = json.loads((work / "rejected/metrics.json").read_text())
+    assert rejected["alignment"]["mapped_fragments"] == 1
+    assert rejected["alignment"]["unmapped"] == 61
+    assert set(read_pairs(work / "rejected.cgf")) == {13000}
+    assert not (work / "rejected/peaks.narrowPeak").read_bytes()
 
 
 def test_align(binary, docker_image, work):
@@ -276,6 +342,8 @@ def test_align(binary, docker_image, work):
     bam_args = paired[:-2] + ["--emit-bam", "pairs.bam"]
     bam = subprocess.run(bam_args, cwd=work, capture_output=True)
     if bam.returncode == 0:
+        if shutil.which("bowtie2"):
+            test_refinement(binary, work, a)
         assert not bam.stdout
         decoded = gzip.decompress((work / "pairs.bam").read_bytes())
         assert decoded.startswith(b"BAM\x01") and b"@SQ\tSN:a" in decoded

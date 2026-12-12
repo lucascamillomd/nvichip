@@ -252,6 +252,28 @@ void test_pairs(const Inputs& in) {
     check(mismatch.next_batch(a, b, 1) == 1, "first pair not returned");
     expect_error([&] { mismatch.next_batch(a, b, 1); }, "pair 2");
 }
+
+void test_replay(const Inputs& in) {
+    const auto first = record("one/1 1:N:0:ACGT");
+    const auto last = record("three/1 1:N:0:TGCA");
+    const auto a = in.write("replay-a", record("skip") + first);
+    const auto b = in.write("replay-b", record("two") + last, "wb");
+    ReadOptions options;
+    options.skip = 1;
+    options.trim5 = 1;
+    FastqReader reader({a, b}, 6, 2, false, 2, options);
+    std::unique_ptr<FILE, decltype(&std::fclose)> out(std::tmpfile(), std::fclose);
+    check(bool(out), "cannot open replay buffer");
+    const uint32_t zero[] = {0}, two[] = {2}, missing[] = {3};
+    check(reader.copy_selected(zero, out.get()) == std::vector<string>{"one"}, "skipped replay offset");
+    check(reader.copy_selected(two, out.get()) == std::vector<string>{"three"}, "replay across lanes");
+    expect_error([&] { reader.copy_selected(two, out.get()); }, "order");
+    expect_error([&] { reader.copy_selected(missing, out.get()); }, "ended");
+    std::rewind(out.get());
+    char data[256];
+    const auto n = std::fread(data, 1, sizeof(data), out.get());
+    check(string(data, n) == first + last, "replay lost FASTQ comments or applied trimming early");
+}
 } // namespace
 
 int main() {
@@ -264,6 +286,7 @@ int main() {
         test_invalid(in);
         test_pipeline(in);
         test_pairs(in);
+        test_replay(in);
         std::cout << "[PASS] FASTQ decoding, file integrity and paired reads\n";
         return 0;
     } catch (const std::exception& e) {

@@ -73,7 +73,7 @@
   <rect class="bp" x="370" y="280" width="20" height="13" rx="3"/>
   <text x="399" y="293">Base-pair Jaccard</text>
   <rect class="exact" x="598" y="280" width="20" height="13" rx="3"/>
-  <text x="627" y="293">Exact peak boundaries</text>
+  <text x="627" y="293">Both ends exact</text>
   <path class="grid" d="M185 314v143M310 314v143M435 314v143M560 314v143M685 314v143"/>
   <text class="bold" x="24" y="341">Single-end</text>
   <text class="muted" x="24" y="364">30,187 CPU peaks</text>

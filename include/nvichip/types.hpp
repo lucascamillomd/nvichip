@@ -240,6 +240,9 @@ struct AlignStats {
     int64_t multi_exact_fast = 0;       // Finalized in Stage 1 exact multi-hit fast path
     int64_t seed_dp_mapped = 0;         // Mapped via Stage 2-4 seed + DP
     int64_t mate_rescued = 0;           // PE pairs rescued via anchored mate DP
+    int64_t rechecked_pairs = 0;        // Paired reads submitted to Bowtie2 after preliminary peak calling
+    int64_t rechecked_control_pairs = 0;
+    double refinement_time_s = 0.0;
     int64_t unmapped = 0;
     int64_t duplicate_fragments = 0;
     int64_t high_mapq_fragments = 0;    // MAPQ >= min_mapq before dedup

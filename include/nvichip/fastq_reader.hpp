@@ -1,8 +1,10 @@
 #pragma once
 
 #include "nvichip/types.hpp"
+#include <cstdio>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -58,6 +60,10 @@ public:
 
     // Read up to max_reads into batch. Returns number of reads read (0 on EOF).
     uint32_t next_batch(ReadBatch& batch, uint32_t max_reads);
+
+    // Replay a validated input in increasing ordinal order. Use a fresh
+    // reader for replay. Ordinal zero is the first record after --skip.
+    std::vector<std::string> copy_selected(std::span<const uint32_t> ordinals, FILE* output);
 
     bool eof() const;
 

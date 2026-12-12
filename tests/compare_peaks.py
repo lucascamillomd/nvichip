@@ -50,6 +50,13 @@ def _hits(queries, merged):
     return count
 
 
+def _exact_boundaries(a, b, side):
+    """Count matching starts or ends independently, using each coordinate once per copy."""
+    left = Counter((row[0], row[side]) for row in a)
+    right = Counter((row[0], row[side]) for row in b)
+    return sum((left & right).values())
+
+
 def interval_jaccard_and_overlap(a, b):
     """Use merged coverage for Jaccard and original rows for interval counts.
 
@@ -83,6 +90,8 @@ def interval_jaccard_and_overlap(a, b):
         "n_gpu": len(a),
         "n_ref": len(b),
         "exact_intervals": sum((Counter(a) & Counter(b)).values()),
+        "exact_starts": _exact_boundaries(a, b, 1),
+        "exact_ends": _exact_boundaries(a, b, 2),
         "intersection_bp": intersection,
         "union_bp": union,
         "bp_jaccard": intersection / union if union else None,

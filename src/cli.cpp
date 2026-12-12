@@ -58,6 +58,8 @@ Inputs and outputs
   -S, --emit-sam FILE       SE or PE SAM output, - for stdout (default in bowtie2 mode)
   --emit-bam FILE           Unsorted BAM instead of SAM, - for stdout (requires HTSlib)
   --peaks-only              Write only the retained peak file and any explicitly requested export
+  --refine-peaks[=all]      Recheck pairs near preliminary peaks with CPU Bowtie2, then call again
+                            Paired end-to-end run or batch. =all includes weak and duplicate pairs
   --quiet                   Suppress progress and summary messages
   --xeq                     Use = and X for matches and substitutions in CIGAR
   --no-unal --no-hd --no-sq Suppress unmapped records, the header, or reference lines
@@ -259,6 +261,14 @@ CliArgs parse_cli(int argc, char** argv) {
                 throw std::runtime_error("--peaks-only requires a peak command");
             a.peaks_only = true;
             a.filter.complexity = false;
+        }
+        else if (arg == "--refine-peaks") {
+            if (a.subcmd != "run" && a.subcmd != "batch")
+                throw std::runtime_error("--refine-peaks requires run or batch");
+            if (attached && *attached != "all")
+                throw std::runtime_error("Use --refine-peaks or --refine-peaks=all");
+            a.refinement = attached ? PeakRefinement::All : PeakRefinement::Selective;
+            attached.reset();
         }
         else if (arg == "--quiet") a.quiet = true;
         else if (arg == "--profile") a.align.profile = true;
@@ -549,6 +559,15 @@ CliArgs parse_cli(int argc, char** argv) {
     if (a.name.empty() || a.name.find_first_of("/\t\r\n") != std::string::npos)
         throw std::runtime_error("Invalid output name, use --outdir for the directory");
     a.align.paired = !a.r1_files.empty() || !a.r2_files.empty();
+    if (a.refinement != PeakRefinement::Off) {
+        if ((a.subcmd == "run" && !a.align.paired) || mode != AlignMode::EndToEnd)
+            throw std::runtime_error("--refine-peaks requires paired-end reads in end-to-end mode");
+        if (a.align.emit_sam)
+            throw std::runtime_error("--refine-peaks cannot export first-pass SAM or BAM. Use --emit-cgf for refined fragments");
+#ifndef NVICHIP_HTS
+        throw std::runtime_error("--refine-peaks requires HTSlib and bowtie2 on PATH");
+#endif
+    }
     if (a.subcmd != "batch") resolve_presets(a);
     if (!(a.peak.qvalue > 0 && a.peak.qvalue <= 1 && a.peak.broad_cutoff > 0 && a.peak.broad_cutoff <= 1))
         throw std::runtime_error("Peak cutoffs must be in (0, 1]");

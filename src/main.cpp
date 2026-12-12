@@ -3,6 +3,7 @@
 #include "alignment_input.hpp"
 #include "cli.hpp"
 #include "output_paths.hpp"
+#include "refine_peaks.hpp"
 #include "nvichip/bt2_index.hpp"
 #include "nvichip/dedup_filter_gpu.cuh"
 #include "nvichip/io_outputs.hpp"
@@ -195,6 +196,13 @@ void validate_library(const CliArgs& a) {
     for (const auto* paths : {&a.se_files, &a.r1_files, &a.r2_files, &a.ctrl_se, &a.ctrl_r1, &a.ctrl_r2})
         pipes += std::count(paths->begin(), paths->end(), "-");
     if (pipes > 1) throw std::runtime_error("Only one FASTQ input can use stdin");
+    if (a.refinement != PeakRefinement::Off) {
+        if (!a.align.paired) throw std::runtime_error("--refine-peaks requires paired-end reads");
+        for (const auto* paths : {&a.r1_files, &a.r2_files, &a.ctrl_r1, &a.ctrl_r2})
+            for (const auto& path : *paths)
+                if (path == "-" || !fs::is_regular_file(path))
+                    throw std::runtime_error("--refine-peaks needs regular FASTQ files for a second pass");
+    }
     if (a.align.paired) {
         if (!a.se_files.empty() || a.r1_files.empty() || a.r1_files.size() != a.r2_files.size())
             throw std::runtime_error("Use either -U or matching -1 and -2 file lists");
@@ -218,7 +226,9 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
     fs::create_directories(a.outdir);
     const bool needs_spp = !a.align.paired && a.peak.mark_class == MarkClass::Narrow &&
                            !a.peak.extsize && !a.no_spp;
+    const bool refine = a.refinement != PeakRefinement::Off;
     const bool resident = a.peaks_only && a.filter.usable_cap <= 0;
+    InputPairs original, original_ctrl;
     DeviceLibrary device_treatment, device_control;
     const bool can_bin = a.filter.duplicate_policy == DuplicatePolicy::Remove;
     auto* dt = resident && a.emit_cgf.empty() && (!needs_spp || can_bin) ? &device_treatment : nullptr;
@@ -231,7 +241,8 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
         if (control) input = std::make_unique<FastqPipeline>(cfg, cfg.paired ? a.ctrl_r1 : a.ctrl_se, a.ctrl_r2);
         align_fastq_gpu(index, *input, cfg, raw, alignment, nullptr, &device);
         input.reset();
-        dedup_and_filter_gpu(raw, contigs, cfg.paired, a.filter, calling, filter, false, nullptr, &device, control ? dc : dt);
+        dedup_and_filter_gpu(raw, contigs, cfg.paired, a.filter, calling, filter, false, nullptr, &device,
+                             control ? dc : dt, refine ? (control ? &original_ctrl : &original) : nullptr);
         alignment.duplicate_fragments = filter.duplicates;
         return calling;
     };
@@ -239,11 +250,40 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
     AlignStats alignment{}, ctrl_alignment{};
     FilterStats filter{}, ctrl_filter{};
     auto treatment = align_filter(false, alignment, filter);
-    if (!a.emit_cgf.empty()) write_fragments_bin(a.emit_cgf, treatment, contigs, a.align.paired);
     const bool has_ctrl = !a.ctrl_se.empty() || !a.ctrl_r1.empty();
     Fragments ctrl;
     if (has_ctrl) ctrl = align_filter(true, ctrl_alignment, ctrl_filter);
     if (!batch) index.release_gpu();
+
+    if (refine) {
+        auto refine_start = Clock::now();
+        std::vector<Peak> preliminary;
+        PeakCallStats preliminary_stats;
+        call_peaks_gpu(treatment, has_ctrl ? &ctrl : nullptr, contigs, true, a.peak, preliminary,
+                       preliminary_stats, dt, has_ctrl ? dc : nullptr);
+        auto recheck = [&](bool control, InputPairs& pairs, Fragments& calling, AlignStats& aln,
+                           FilterStats& filtered, DeviceLibrary* resident_library) {
+            refine_pairs(a, control, contigs, preliminary, pairs, aln);
+            if (aln.rechecked_pairs) {
+                // A changed placement can change the duplicate winner away from
+                // the initial peak too. Recompute eligibility genome-wide.
+                if (resident_library) resident_library->rows.allocate(0);
+                dedup_and_filter_gpu(pairs.rows, contigs, true, a.filter, calling, filtered, false,
+                                     &pairs.quality, nullptr, resident_library);
+                aln.duplicate_fragments = filtered.duplicates;
+            }
+            pairs = {};
+        };
+        recheck(false, original, treatment, alignment, filter, dt);
+        if (has_ctrl) recheck(true, original_ctrl, ctrl, ctrl_alignment, ctrl_filter, dc);
+        alignment.rechecked_control_pairs = ctrl_alignment.rechecked_pairs;
+        alignment.refinement_time_s = seconds_since(refine_start);
+        if (!a.quiet) std::fprintf(stderr, "[nvichip refine] preliminary=%zu treatment_pairs=%lld "
+                                  "control_pairs=%lld time=%.3fs\n", preliminary.size(),
+                                  static_cast<long long>(alignment.rechecked_pairs),
+                                  static_cast<long long>(ctrl_alignment.rechecked_pairs), alignment.refinement_time_s);
+    }
+    if (!a.emit_cgf.empty()) write_fragments_bin(a.emit_cgf, treatment, contigs, a.align.paired);
 
     SppResult spp{};
     PeakCallStats stats{};
