@@ -316,6 +316,7 @@ struct PeakCallStats {
     int32_t d_used = 0;
     int32_t overlap_extension_bp = 0; // SE length for counts and FRiP, zero for PE
     int32_t tsize_used = 0;
+    int32_t median_span_bp = 0; // Lower median of selected PE treatment spans, zero if unavailable
     int32_t minlen_used = 0;
     int32_t maxgap_used = 0;
     int64_t peaks_called = 0;

@@ -1,7 +1,10 @@
 #include "nvichip/macs3_gpu.cuh"
+#include "nvichip/fragment_store.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -143,6 +146,55 @@ void test_paired_template_means() {
             "broad paired regions link across four times the mean template");
 }
 
+void test_paired_span_median() {
+    const std::vector<ContigInfo> contigs{{"chr", INT32_MAX}};
+    const std::vector<AlignedFragment> control(100, tag(1000, 50));
+    PeakCallStats stats;
+    std::vector<Peak> peaks;
+    PeakConfig cfg;
+    cfg.nolambda = true;
+    auto check = [&](std::vector<int32_t> spans) {
+        std::vector<AlignedFragment> reads;
+        for (int32_t span : spans) {
+            reads.push_back(tag(0, span));
+            reads.back().extra = -7; // The template length differs from the observed span.
+        }
+        std::sort(spans.begin(), spans.end());
+        const auto expected = spans[(spans.size() - 1) / 2];
+        call_peaks_gpu(reads, &control, contigs, true, cfg, peaks, stats);
+        require(stats.median_span_bp == expected, "host PE median disagrees with sorted spans");
+
+        DeviceLibrary device;
+        device.count = reads.size();
+        reads.resize(reads.size() + 32, tag(0, 11)); // unselected tail of the allocation
+        device.rows.allocate(reads.size());
+        device.rows.upload(reads.data(), reads.size());
+        call_peaks_gpu({}, &control, contigs, true, cfg, peaks, stats, &device);
+        require(stats.median_span_bp == expected, "resident PE median disagrees with sorted spans");
+    };
+    check({157});
+    check({200, 80, 160, 100});
+    check({2048, 2047, 120, 2049});
+    check({2048, 2047, 2049});
+    check({65537, 65535, 65536, INT32_MAX, 170});
+    check({100, INT32_MAX, INT32_MAX});
+    check(std::vector<int32_t>(513, 70001));
+    // Interleave high bins within warps and leave a partial final block.
+    std::vector<int32_t> mixed;
+    for (int i = 0; i < 1003; ++i) mixed.push_back((i % 3 << 20) + (i % 5 << 10) + 100 + i % 17);
+    check(mixed);
+    // A skewed library with a long tail.
+    std::mt19937 rng(42);
+    std::lognormal_distribution<double> insert(std::log(172.0), 0.38);
+    std::vector<int32_t> library(65537);
+    for (auto& span : library) span = std::clamp(int(insert(rng)), 50, 500);
+    check(library);
+    cfg.mark_class = MarkClass::Broad;
+    check({180, 161, 210});
+    call_peaks_gpu({}, nullptr, contigs, true, cfg, peaks, stats);
+    require(stats.median_span_bp == 0, "empty treatment must reset the median");
+}
+
 void test_shift_and_order() {
     PeakConfig cfg;
     cfg.extsize = 100;
@@ -189,6 +241,7 @@ int main() {
         test_large_coordinate_and_deep_pileup();
         test_control_projection();
         test_paired_template_means();
+        test_paired_span_median();
         test_shift_and_order();
         test_invalid_controls();
     } catch (const std::exception& e) {

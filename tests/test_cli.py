@@ -10,12 +10,12 @@ import tempfile
 import zipfile
 
 
-def write_cgf(path, names=("a", "b"), paired=False, tid=0):
+def write_cgf(path, names=("a", "b"), paired=False, tid=0, copies=40):
     with path.open("wb") as out:
-        out.write(struct.pack("<8sIIQ", b"CGFRAG01", paired, len(names), 80))
+        out.write(struct.pack("<8sIIQ", b"CGFRAG01", paired, len(names), 2 * copies))
         for name in names:
             out.write(struct.pack("<I", len(name)) + name.encode() + struct.pack("<q", 1000000))
-        for pos in [100, 200] * 40:
+        for pos in [100, 200] * copies:
             out.write(struct.pack("<6ih4BH", tid, pos, 50, 0, pos, 0, 0, 42, 42, 16, 0, 50))
 
 
@@ -126,6 +126,14 @@ def check(binary, work):
     run("callpeak", "-tlong.bedpe", "-g1e6", "-s25", "--llocal", "150", "-o", "paired-auto")
     report = json.loads((work / "paired-auto/NA_metrics.json").read_text())["peaks"]
     assert report["qvalue"] == .05 and report["tsize_used"] == report["maxgap_used"] == 268
+    assert report["median_span_bp"] == 180
+    # Limiting the 600 bp duplicates leaves [100, 120, 140, 600].
+    # Neither the parsed mean nor the 30 control spans enter the median.
+    (work / "skew.bedpe").write_text("chr1\t3000\t3600\n" * 10 + "".join(
+        f"chr1\t100\t{end}\n" for end in (200, 220, 240)))
+    run("callpeak", "-tskew.bedpe", "-cnear.bedpe", "-g1e6", "-o", "skew")
+    report = json.loads((work / "skew/NA_metrics.json").read_text())["peaks"]
+    assert report["treatment_fragments"] == 4 and report["median_span_bp"] == 120
     for opts in (["--slocal", "268"], ["--slocal", "0", "--llocal", "100"]):
         run("callpeak", "-tlong.bedpe", "-cnear.bedpe", "-g1e6", *opts, expect="background window")
     # Masking retains each original MACS3 peak ID, while source_row
@@ -236,7 +244,11 @@ def check(binary, work):
     run("callpeak", "-t", "paired.cgf", "--broad", "--nolambda", "-n", "pe", "-o", "macs")
     info = json.loads((work / "macs/pe_metrics.json").read_text())["peaks"]
     assert info["d_used"] == 50 and info["treatment_fragments"] == 2
+    assert info["median_span_bp"] == 50
     assert (work / "macs/pe_peaks.broadPeak").exists()
+    write_cgf(work / "empty.cgf", paired=True, copies=0)
+    run("callpeaks", "-t", "empty.cgf", "-o", "empty")
+    assert "median_span_bp" not in json.loads((work / "empty/metrics.json").read_text())["peaks"]
 
     def peaks(path):
         return (work / path / "peaks.broadPeak").read_text()
@@ -245,6 +257,7 @@ def check(binary, work):
         run("callpeaks", "-t", "reads." + suffix, "--extsize", "100",
             "--frip-extsize", "40", "--broad", "-o", suffix)
         stats = json.loads((work / suffix / "metrics.json").read_text())["peaks"]
+        assert "median_span_bp" not in stats
         assert stats["d_used"] == 100 and stats["frip"] == 1 and stats["called"] == 1
         assert stats["qvalue"] == .01
         assert stats["overlap_extension_bp"] == 40

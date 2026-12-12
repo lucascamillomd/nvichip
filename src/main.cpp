@@ -106,7 +106,8 @@ void call_and_write(CliArgs& a, const std::vector<ContigInfo>& contigs,
             throw std::runtime_error("Each nonzero background window (--slocal, --llocal) must be at least the fragment length");
     }
     std::vector<Peak> called, kept, removed;
-    call_peaks_gpu(treatment, control, contigs, paired, a.peak, called, stats, device_treat, device_ctrl);
+    call_peaks_gpu(treatment, control, contigs, paired, a.peak, called, stats, device_treat, device_ctrl,
+                   !a.peaks_only);
     for (size_t i = 0; i < called.size(); ++i) called[i].source_ordinal = i + 1;
     if (mask.empty()) kept = std::move(called);
     else apply_artefact_mask(called, mask, kept, removed);
@@ -263,7 +264,7 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
         std::vector<Peak> preliminary;
         PeakCallStats preliminary_stats;
         call_peaks_gpu(treatment, has_ctrl ? &ctrl : nullptr, contigs, true, a.peak, preliminary,
-                       preliminary_stats, dt, has_ctrl ? dc : nullptr);
+                       preliminary_stats, dt, has_ctrl ? dc : nullptr, false);
         auto recheck = [&](bool control, InputPairs& pairs, Fragments& calling, AlignStats& aln,
                            FilterStats& filtered, DeviceLibrary* resident_library) {
             refine_pairs(a, control, contigs, preliminary, pairs, aln);

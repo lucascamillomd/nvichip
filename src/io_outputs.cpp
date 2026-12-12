@@ -166,6 +166,8 @@ void write_metrics_json(
     std::fprintf(f, "    \"d_used\": %d,\n", peak_stats.d_used);
     std::fprintf(f, "    \"overlap_extension_bp\": %d,\n", peak_stats.overlap_extension_bp);
     std::fprintf(f, "    \"tsize_used\": %d,\n", peak_stats.tsize_used);
+    if (align_cfg.paired && peak_stats.median_span_bp > 0)
+        std::fprintf(f, "    \"median_span_bp\": %d,\n", peak_stats.median_span_bp);
     std::fprintf(f, "    \"minlen_used\": %d,\n", peak_stats.minlen_used);
     std::fprintf(f, "    \"maxgap_used\": %d,\n", peak_stats.maxgap_used);
     std::fprintf(f, "    \"called\": %lld,\n", static_cast<long long>(peak_stats.peaks_called));

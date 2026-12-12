@@ -579,6 +579,8 @@ def test_align(binary, docker_image, work):
     assert single["duplicate_policy"] == "remove" and single["peaks"]["d_used"] == 100
     assert single["mark_class"] == "broad" and paired["mark_class"] == "narrow"
     assert paired["alignment"]["mate_rescued"] == 2
+    assert "median_span_bp" not in single["peaks"]
+    assert paired["peaks"]["median_span_bp"] == min(span for span, mq in rescued.values())
     assert (work / "single/peaks.broadPeak").read_bytes() == (work / "batch/single/peaks.broadPeak").read_bytes()
     direct = json.loads((work / "single/metrics.json").read_text())
     for key in ("alignment", "filter", "peaks"):

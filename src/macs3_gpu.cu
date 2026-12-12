@@ -188,6 +188,69 @@ __global__ void project_tags(const AlignedFragment* rows, unsigned n, bool paire
 #endif
 }
 
+// Count ordinary spans exactly in the first pass. Group longer spans by
+// their top 11 bits, then refine only the winning group, 10 bits at a time.
+// Positive int32_t spans need at most 4096 bins and three passes.
+constexpr int SHORT_SPANS = 1 << 11;
+constexpr int SPAN_BINS = 2 * SHORT_SPANS;
+using SpanCount = unsigned long long; // host libraries can exceed UINT32_MAX rows
+
+__host__ __device__ int span_bin(int32_t span, int shift, int prefix) {
+    if (span < SHORT_SPANS) return prefix < 0 ? span : -1;
+    const int key = span >> shift;
+    if (prefix < 0) return SHORT_SPANS + key;
+    return (key >> 10) == prefix ? (key & 1023) : -1;
+}
+
+__global__ void span_counts(const AlignedFragment* rows, unsigned n, int shift, int prefix, SpanCount* bins) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int bin = i < n ? span_bin(rows[i].span, shift, prefix) : -1;
+#if __CUDA_ARCH__ >= 700
+    // All lanes participate, including out-of-range and nonmatching lanes.
+    static_assert(THREADS % 32 == 0);
+    const unsigned peers = __match_any_sync(0xffffffffu, bin);
+    if (bin >= 0 && int(threadIdx.x % 32) == __ffs(peers) - 1)
+        atomicAdd(bins + bin, __popc(peers));
+#else
+    if (bin >= 0) atomicAdd(bins + bin, 1ULL);
+#endif
+}
+
+int32_t lower_median_span(const std::vector<AlignedFragment>& host, const DeviceLibrary* device) {
+    const size_t n = device ? device->count : host.size();
+    size_t rank = (n - 1) / 2; // The caller has already excluded empty treatments.
+    std::vector<SpanCount> bins(SPAN_BINS);
+    DeviceBuffer<SpanCount> counts(device ? SPAN_BINS : 0);
+    auto select = [&](int shift, int prefix, size_t expected) {
+        if (device) {
+            constexpr size_t bytes = SPAN_BINS * sizeof(SpanCount);
+            cuda_check(cudaMemset(counts, 0, bytes), "clear span histogram");
+            const unsigned blocks = 1 + (device->count - 1) / THREADS;
+            span_counts<<<blocks, THREADS>>>(device->rows, device->count, shift, prefix, counts);
+            cuda_check(cudaGetLastError(), "count treatment spans");
+            cuda_check(cudaMemcpy(bins.data(), counts, bytes, cudaMemcpyDeviceToHost), "read span histogram");
+        } else {
+            std::fill(bins.begin(), bins.end(), 0);
+            for (const auto& row : host) {
+                const int bin = span_bin(row.span, shift, prefix);
+                if (bin >= 0) ++bins[bin];
+            }
+        }
+        if (std::accumulate(bins.begin(), bins.end(), size_t(0)) != expected)
+            throw std::runtime_error("Inconsistent treatment span count");
+        int bin = 0;
+        while (rank >= bins[bin]) rank -= bins[bin++];
+        return bin;
+    };
+    const int first = select(20, -1, n);
+    if (first < SHORT_SPANS) return first;
+    const int high = first - SHORT_SPANS;
+    const int middle = select(10, high, bins[first]);
+    const int prefix = (high << 10) | middle;
+    const int low = select(0, prefix, bins[middle]);
+    return (prefix << 10) | low;
+}
+
 struct Library {
     std::vector<Range> ranges;
     std::vector<Tag> tags;
@@ -673,7 +736,8 @@ void call_peaks_gpu(
     bool paired,
     const PeakConfig& cfg,
     std::vector<Peak>& out_peaks,
-    PeakCallStats& stats, const DeviceLibrary* device_treat, const DeviceLibrary* device_ctrl
+    PeakCallStats& stats, const DeviceLibrary* device_treat, const DeviceLibrary* device_ctrl,
+    bool compute_span_median
 ) {
     auto started = std::chrono::steady_clock::now();
     stats = {};
@@ -730,6 +794,8 @@ void call_peaks_gpu(
     }
     stats.d_used = d;
     stats.tsize_used = tsize;
+    if (paired && compute_span_median)
+        stats.median_span_bp = lower_median_span(treat_fragments, device_treat);
     stats.minlen_used = cfg.minlen > 0 ? cfg.minlen : d;
     stats.maxgap_used = cfg.maxgap > 0 ? cfg.maxgap : tsize;
 
