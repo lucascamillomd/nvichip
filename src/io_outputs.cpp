@@ -116,6 +116,7 @@ void write_metrics_json(
     std::fprintf(f, "    \"seed_dp_mapped\": %lld,\n", static_cast<long long>(align_stats.seed_dp_mapped));
     std::fprintf(f, "    \"mate_rescued\": %lld,\n", static_cast<long long>(align_stats.mate_rescued));
     if (align_stats.refinement_time_s > 0) {
+        std::fprintf(f, "    \"refinement_backend\": \"%s\",\n", align_stats.gpu_refinement ? "gpu" : "bowtie2");
         std::fprintf(f, "    \"rechecked_pairs\": %lld,\n", static_cast<long long>(align_stats.rechecked_pairs));
         std::fprintf(f, "    \"rechecked_control_pairs\": %lld,\n",
                      static_cast<long long>(align_stats.rechecked_control_pairs));

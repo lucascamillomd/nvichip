@@ -1,5 +1,6 @@
 #include "nvichip/bt2_index.hpp"
 #include "nvichip/dedup_filter_gpu.cuh"
+#include "nvichip/fragment_store.cuh"
 #include "nvichip/macs3_gpu.cuh"
 #include "nvichip/mask_overlap.hpp"
 #include "nvichip/spp_gpu.cuh"
@@ -161,6 +162,43 @@ int test_wide_coordinates_and_overlaps() {
     return 0;
 }
 
+int test_resident_counts() {
+    // Include clipped ends, adjacent peaks, multi-peak fragments, duplicates
+    // and partial warps. Compare every count in the caller's original order.
+    const std::vector<ContigInfo> contigs{{"first", 1000}, {"second", 430}};
+    const std::vector<Peak> peaks{{1, 0, 8}, {0, 950, 1000}, {0, 10, 15}, {0, 15, 18},
+                                  {1, 99, 200}, {0, 110, 350}, {1, 429, 430}};
+    std::mt19937 rng(15);
+    std::vector<AlignedFragment> reads(10003);
+    for (auto& f : reads) {
+        f.tid = rng() % 2;
+        f.start = rng() % contigs[f.tid].length;
+        f.span = 1 + rng() % 500;
+        f.flags = FRAG_MAPPED | (rng() % 2 ? FRAG_REVERSE : 0) | (rng() % 3 ? 0 : FRAG_DUPLICATE);
+    }
+    DeviceLibrary library;
+    library.count = reads.size();
+    library.rows.allocate(reads.size());
+    library.rows.upload(reads.data(), reads.size());
+    for (bool paired : {true, false}) for (int shift : {-50, 0, 70}) {
+        auto host = peaks, gpu = peaks;
+        PeakCallStats a{}, b{};
+        count_peak_overlaps(reads, contigs, paired, 135, host, a, shift);
+        count_peak_overlaps({}, contigs, paired, 135, gpu, b, shift, &library);
+        CHECK(a.frip == b.frip && a.overlapping_fragments == b.overlapping_fragments &&
+              a.overlapping_duplicates == b.overlapping_duplicates, "resident FRiP and duplicate totals");
+        for (size_t i = 0; i < peaks.size(); ++i)
+            CHECK(host[i].total_fragments == gpu[i].total_fragments &&
+                  host[i].duplicate_fragments == gpu[i].duplicate_fragments, "resident per-peak counts");
+        library.count = 0;
+        count_peak_overlaps({}, contigs, paired, 135, gpu, b, shift, &library);
+        CHECK(b.frip == 0 && !b.overlapping_fragments && !gpu[2].total_fragments, "empty device prefix");
+        library.count = reads.size();
+    }
+    std::puts("[PASS] resident peak counts and FRiP");
+    return 0;
+}
+
 int test_synthetic_peaks_and_spp() {
     std::vector<ContigInfo> contigs = {{"chr1", 5000000}};
     std::vector<AlignedFragment> frags;
@@ -250,6 +288,7 @@ int main() {
     rc |= test_poisson_pscore();
     rc |= test_dedup_and_filter();
     rc |= test_wide_coordinates_and_overlaps();
+    rc |= test_resident_counts();
     rc |= test_synthetic_peaks_and_spp();
     if (rc == 0) std::printf("All unit tests passed.\n");
     return rc;

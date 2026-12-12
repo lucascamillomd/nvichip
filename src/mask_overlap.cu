@@ -1,4 +1,5 @@
 #include "nvichip/mask_overlap.hpp"
+#include "nvichip/fragment_store.cuh"
 
 #include <zlib.h>
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace nvichip {
 
 namespace {
 
-inline uint64_t sort_key(int32_t tid, int32_t pos) {
+__host__ __device__ inline uint64_t sort_key(int32_t tid, int32_t pos) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(tid)) << 32) |
            static_cast<uint64_t>(static_cast<uint32_t>(pos));
 }
@@ -116,6 +117,66 @@ void apply_artefact_mask(
     }
 }
 
+namespace {
+
+// Use the same clipped, half-open fragment on the host and the GPU.
+__host__ __device__ bool fragment_range(const AlignedFragment& f, int64_t length, bool paired,
+                                        int32_t extension, int32_t shift, uint64_t& start, uint64_t& end) {
+    int64_t s = f.start, e = s + f.span;
+    if (!paired) {
+        if (f.flags & FRAG_REVERSE) {
+            e -= shift;
+            s = e - extension;
+        } else {
+            s += shift;
+            e = s + extension;
+        }
+    }
+    if (s < 0) s = 0;
+    if (e > length) e = length;
+    if (s >= e) return false;
+    start = sort_key(f.tid, s);
+    end = sort_key(f.tid, e);
+    return true;
+}
+
+__device__ size_t lower_bound_index(const uint64_t* keys, size_t lo, size_t hi, uint64_t target) {
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (keys[mid] < target) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// One fragment contributes once to FRiP and once to each peak it overlaps.
+// CUB limits the library to INT_MAX rows, so each signed delta fits in int.
+__global__ void overlap_kernel(const AlignedFragment* rows, uint32_t n, const int64_t* lengths,
+                               size_t n_contigs, bool paired, int32_t extension, int32_t shift,
+                               const uint64_t* starts, const uint64_t* ends, size_t count, int2* delta) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const auto& f = rows[i];
+    if (f.tid < 0 || size_t(f.tid) >= n_contigs) return;
+    uint64_t s, e;
+    if (!fragment_range(f, lengths[f.tid], paired, extension, shift, s, e)) return;
+    const size_t first = lower_bound_index(ends, 0, count, s + 1);
+    if (first == count || starts[first] >= e) return;
+    size_t after = first + 1;
+    if (after < count && starts[after] < e)
+        after = lower_bound_index(starts, after, count, e);
+    atomicAdd(&delta[first].x, 1);
+    atomicSub(&delta[after].x, 1);
+    atomicAdd(&delta[count + 1].x, 1);
+    if (f.flags & FRAG_DUPLICATE) {
+        atomicAdd(&delta[first].y, 1);
+        atomicSub(&delta[after].y, 1);
+        atomicAdd(&delta[count + 1].y, 1);
+    }
+}
+
+} // namespace
+
 void count_peak_overlaps(
     const std::vector<AlignedFragment>& calling_fragments,
     const std::vector<ContigInfo>& contigs,
@@ -123,14 +184,16 @@ void count_peak_overlaps(
     int32_t se_extension_bp,
     std::vector<Peak>& peaks,
     PeakCallStats& stats,
-    int32_t shift_bp
+    int32_t shift_bp,
+    const DeviceLibrary* resident
 ) {
     stats.overlap_extension_bp = paired ? 0 : se_extension_bp;
     stats.overlapping_fragments = 0;
     stats.overlapping_duplicates = 0;
     stats.frip = 0.0;
     for (auto& pk : peaks) pk.total_fragments = pk.duplicate_fragments = 0;
-    if (peaks.empty() || calling_fragments.empty()) return;
+    const size_t n = resident ? resident->count : calling_fragments.size();
+    if (peaks.empty() || !n || contigs.empty()) return;
 
     // Sort disjoint peak indices by (tid, start) for O(log P) binary search + diff-array counting
     const size_t P = peaks.size();
@@ -151,44 +214,54 @@ void count_peak_overlaps(
     int64_t ov_tot = 0;
     int64_t ov_dup = 0;
 
-    // Sorted fragments usually hit the same pair of neighboring peaks.
-    // Allow a few steps in either direction for reverse-strand extensions.
-    // Random input and large jumps fall back to binary search.
-    size_t first = 0;
-    for (const auto& f : calling_fragments) {
-        if (f.tid < 0 || static_cast<size_t>(f.tid) >= contigs.size()) continue;
-        const int64_t clen = contigs[f.tid].length;
-        int64_t s = f.start;
-        int64_t e = s + f.span;
-        if (!paired) {
-            if (f.flags & FRAG_REVERSE) {
-                e -= shift_bp;
-                s = e - se_extension_bp;
-            } else {
-                s += shift_bp;
-                e = s + se_extension_bp;
-            }
+    if (resident) {
+        std::vector<int64_t> lengths;
+        for (const auto& c : contigs) lengths.push_back(c.length);
+        DeviceBuffer<int64_t> d_lengths(lengths.size());
+        DeviceBuffer<uint64_t> starts(P), ends(P);
+        d_lengths.upload(lengths.data(), lengths.size());
+        starts.upload(p_starts.data(), P);
+        ends.upload(p_ends.data(), P);
+        // P+1 difference entries followed by the two library totals.
+        std::vector<int2> delta(P + 2);
+        DeviceBuffer<int2> d_delta(delta.size());
+        const size_t bytes = delta.size() * sizeof(int2);
+        cuda_check(cudaMemset(d_delta, 0, bytes), "clear peak counts");
+        overlap_kernel<<<(n + 255) / 256, 256>>>(resident->rows, resident->count, d_lengths, lengths.size(),
+            paired, se_extension_bp, shift_bp, starts, ends, P, d_delta);
+        cuda_check(cudaGetLastError(), "count peak overlaps");
+        cuda_check(cudaMemcpy(delta.data(), d_delta, bytes, cudaMemcpyDeviceToHost), "download peak counts");
+        ov_tot = delta.back().x;
+        ov_dup = delta.back().y;
+        for (size_t i = 0; i < P; ++i) {
+            diff_tot[i] = delta[i].x;
+            diff_dup[i] = delta[i].y;
         }
-        s = std::max<int64_t>(0, s);
-        e = std::min(clen, e);
-        if (s >= e) continue;
-
-        const uint64_t fs = sort_key(f.tid, s), fe = sort_key(f.tid, e);
-        if (first && fs < p_ends[first - 1]) --first;
-        if (first < P && fs >= p_ends[first]) ++first;
-        if ((first && fs < p_ends[first - 1]) || (first < P && fs >= p_ends[first]))
-            first = std::upper_bound(p_ends.begin(), p_ends.end(), fs) - p_ends.begin();
-        if (first == P || p_starts[first] >= fe) continue;
-        size_t after = first + 1;
-        if (after < P && p_starts[after] < fe)
-            after = std::lower_bound(p_starts.begin() + after, p_starts.end(), fe) - p_starts.begin();
-        ++ov_tot;
-        diff_tot[first] += 1;
-        diff_tot[after] -= 1;
-        if (f.flags & FRAG_DUPLICATE) {
-            ++ov_dup;
-            diff_dup[first] += 1;
-            diff_dup[after] -= 1;
+    } else {
+        // Sorted fragments usually hit the same pair of neighboring peaks.
+        // Allow a few steps in either direction for reverse-strand extensions.
+        // Random input and large jumps fall back to binary search.
+        size_t first = 0;
+        for (const auto& f : calling_fragments) {
+            if (f.tid < 0 || static_cast<size_t>(f.tid) >= contigs.size()) continue;
+            uint64_t fs, fe;
+            if (!fragment_range(f, contigs[f.tid].length, paired, se_extension_bp, shift_bp, fs, fe)) continue;
+            if (first && fs < p_ends[first - 1]) --first;
+            if (first < P && fs >= p_ends[first]) ++first;
+            if ((first && fs < p_ends[first - 1]) || (first < P && fs >= p_ends[first]))
+                first = std::upper_bound(p_ends.begin(), p_ends.end(), fs) - p_ends.begin();
+            if (first == P || p_starts[first] >= fe) continue;
+            size_t after = first + 1;
+            if (after < P && p_starts[after] < fe)
+                after = std::lower_bound(p_starts.begin() + after, p_starts.end(), fe) - p_starts.begin();
+            ++ov_tot;
+            diff_tot[first] += 1;
+            diff_tot[after] -= 1;
+            if (f.flags & FRAG_DUPLICATE) {
+                ++ov_dup;
+                diff_dup[first] += 1;
+                diff_dup[after] -= 1;
+            }
         }
     }
 
@@ -202,7 +275,7 @@ void count_peak_overlaps(
 
     stats.overlapping_fragments = ov_tot;
     stats.overlapping_duplicates = ov_dup;
-    stats.frip = static_cast<double>(ov_tot) / static_cast<double>(calling_fragments.size());
+    stats.frip = static_cast<double>(ov_tot) / static_cast<double>(n);
 }
 
 } // namespace nvichip

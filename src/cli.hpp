@@ -4,7 +4,7 @@
 
 namespace nvichip {
 
-enum class PeakRefinement { Off, Selective, All };
+enum class PeakRefinement { Off, Selective, All, Gpu };
 
 struct CliArgs {
     std::string subcmd;
