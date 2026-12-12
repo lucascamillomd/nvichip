@@ -44,11 +44,11 @@ Run `nvichip --help` for supported options. The [command guide](docs/usage.md) c
 
 We timed Bowtie2, samtools and MACS3 on a Core i9-14900KF and `nvichip run --peaks-only` on an RTX 4090. Both workflows started with the same trimmed, compressed mouse FASTQ.
 
-| Input | CPU | Earlier GPU build | Public build on a busy GPU | Peak Jaccard |
+| Input | CPU | nvichip | Speedup | Peak Jaccard |
 |---|---:|---:|---:|---:|
-| 29.29 million single-end reads | 503.81 s | 4.45 s, 113× | 4.74 s, 106× | 99.79% |
-| 9.44 million read pairs | 1,377.70 s | 6.27 s, 220× | 14.62 s, 94× | 98.47% |
+| 29.29 million single-end reads | 503.81 s | 5.85 s | 86× | 99.79% |
+| 9.44 million read pairs | 1,377.70 s | 10.94 s | 126× | 98.47% |
 
-The CPU workflow wrote intermediate files and quality reports. Each GPU time is the median of three runs. Another job shared the GPU during the second series. Both builds produced identical peak files.
+The CPU workflow wrote intermediate files and quality reports. GPU times are medians of three runs from a public checkout. Across three builds and varying GPU loads, median speedups ranged from 86× to 113× for single-end reads and 94× to 220× for pairs. All builds produced identical peak files.
 
 Peak Jaccard measures the fraction of covered bases shared by both peak sets. We used both libraries during development. All 31 paired-end reference peaks overlapped a GPU peak. Fifteen matched both boundaries. See [raw times, settings and agreement checks](BENCHMARKS.md).

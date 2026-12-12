@@ -2,20 +2,22 @@
 
 ## FASTQ to peaks
 
-We measured these mouse libraries during development, before the public build. The results measure agreement with a recorded Bowtie2, samtools and MACS3 workflow on those libraries. They do not establish biological accuracy or predict a speedup on another machine.
+We built commit `7fbed24` from a public clone with Ubuntu 22.04 libraries. We compared it with a recorded Bowtie2, samtools and MACS3 workflow on two mouse libraries used in development. These comparisons measure agreement on those inputs. They do not establish biological accuracy or predict a speedup on another machine.
 
 | Trimmed input | CPU wall time | Three GPU runs in seconds | GPU median | Speedup | Peak Jaccard |
 |---|---:|---|---:|---:|---:|
-| 29,291,220 single-end reads | 503.812 s | 4.51, 4.45, 4.45 | 4.45 s | 113.2× | 99.79% |
-| 9,442,493 read pairs | 1,377.703 s | 6.33, 6.27, 6.16 | 6.27 s | 219.7× | 98.47% |
+| 29,291,220 single-end reads | 503.812 s | 5.85, 5.67, 7.80 | 5.85 s | 86.1× | 99.79% |
+| 9,442,493 read pairs | 1,377.703 s | 10.28, 10.94, 12.66 | 10.94 s | 125.9× | 98.47% |
 
 We used a Core i9-14900KF and a shared RTX 4090. Each GPU run started a fresh process, loaded the GRCm39 index, decoded gzipped FASTQ, aligned reads, marked duplicates, filtered fragments, estimated single-end length when needed, called peaks and wrote the retained file. Files could be in the OS cache. All three repeats produced identical peak files per input. We also checked the retained file against a full run with quality metrics.
 
 The speedup divides one recorded CPU workflow time by the median GPU time. The CPU workflow wrote intermediate alignments and quality reports and included container overhead. The GPU used `run --peaks-only` and kept fragments in memory. Both timings exclude downloads, raw read selection, trimming and index construction. These ratios apply to the workflows as run. They do not measure an isolated alignment or peak calling kernel.
 
-### Release check with a shared GPU
+### Other builds and GPU load
 
-We repeated the benchmark on the first public build, `09e5ec9`. We alternated peak-only runs with runs that also produced overlap counts, strand correlation diagnostics when applicable and quality metrics. All twelve outputs matched the corresponding retained peak file byte for byte. Another job was using the GPU during most of this series. GPU utilization immediately before nine of the twelve launches was at least 97%. Treat the differences between the two series as variation under different machine loads.
+GPU utilization immediately before the six launches above ranged from 1% to 69%. In an earlier development build, single-end runs took 4.51, 4.45 and 4.45 s (median speedup 113.2×). Paired runs took 6.33, 6.27 and 6.16 s (219.7×). All six peak files from the public checkout matched the development files byte for byte.
+
+On the first public build, `09e5ec9`, we alternated peak-only runs with runs that also produced overlap counts, strand correlation diagnostics when applicable and quality metrics. All twelve outputs matched the corresponding retained peak file. GPU utilization immediately before nine of these twelve launches was at least 97%. Machine load and build dependencies varied across series, so the timings cannot isolate the effect of code changes.
 
 | Input and output | Times in seconds | Median | CPU time divided by median |
 |---|---|---:|---:|
@@ -26,7 +28,7 @@ We repeated the benchmark on the first public build, `09e5ec9`. We alternated pe
 
 The full GPU runs still skipped SAM and BAM export. For a library that needs intermediate alignments, time the export with the storage and compression settings you plan to use.
 
-In a separate check, we alternated three peak-only runs of each build on the same machine. The earlier and public builds took 4.84 and 4.91 s by median for single-end reads and 14.64 and 14.56 s for paired reads. All peak intervals matched between builds.
+In a separate check, we alternated three peak-only runs of the development build and `09e5ec9` on the same machine. Median times were 4.84 and 4.91 s for single-end reads and 14.64 and 14.56 s for paired reads. All peak intervals matched between builds.
 
 ### Inputs and reference settings
 
