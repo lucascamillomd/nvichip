@@ -2,7 +2,7 @@
 
 ## FASTQ to peaks
 
-These mouse libraries were used during development. The results measure agreement with a recorded Bowtie2, samtools and MACS3 workflow on those libraries. They do not establish biological accuracy or predict a speedup on another machine.
+We measured these mouse libraries during development, before the public build. The results measure agreement with a recorded Bowtie2, samtools and MACS3 workflow on those libraries. They do not establish biological accuracy or predict a speedup on another machine.
 
 | Trimmed input | CPU wall time | Three GPU runs in seconds | GPU median | Speedup | Peak Jaccard |
 |---|---:|---|---:|---:|---:|
@@ -12,6 +12,21 @@ These mouse libraries were used during development. The results measure agreemen
 We used a Core i9-14900KF and a shared RTX 4090. Each GPU run started a fresh process, loaded the GRCm39 index, decoded gzipped FASTQ, aligned reads, marked duplicates, filtered fragments, estimated single-end length when needed, called peaks and wrote the retained file. Files could be in the OS cache. All three repeats produced identical peak files per input. We also checked the retained file against a full run with quality metrics.
 
 The speedup divides one recorded CPU workflow time by the median GPU time. The CPU workflow wrote intermediate alignments and quality reports and included container overhead. The GPU used `run --peaks-only` and kept fragments in memory. Both timings exclude downloads, raw read selection, trimming and index construction. These ratios apply to the workflows as run. They do not measure an isolated alignment or peak calling kernel.
+
+### Release check with a shared GPU
+
+We repeated the benchmark on the first public build, `09e5ec9`. We alternated peak-only runs with runs that also produced overlap counts, strand correlation diagnostics when applicable and quality metrics. All twelve outputs matched the corresponding retained peak file byte for byte. Another job was using the GPU during most of this series. GPU utilization immediately before nine of the twelve launches was at least 97%. Treat the differences between the two series as variation under different machine loads.
+
+| Input and output | Times in seconds | Median | CPU time divided by median |
+|---|---|---:|---:|
+| Single-end, peaks only | 4.81, 4.69, 4.74 | 4.74 s | 106.3× |
+| Single-end, counts and quality reports | 6.25, 6.42, 6.41 | 6.41 s | 78.6× |
+| Paired-end, peaks only | 13.59, 14.80, 14.62 | 14.62 s | 94.2× |
+| Paired-end, counts and quality reports | 14.90, 14.76, 14.93 | 14.90 s | 92.5× |
+
+The full GPU runs still skipped SAM and BAM export. For a library that needs intermediate alignments, time the export with the storage and compression settings you plan to use.
+
+In a separate check, we alternated three peak-only runs of each build on the same machine. The earlier and public builds took 4.84 and 4.91 s by median for single-end reads and 14.64 and 14.56 s for paired reads. All peak intervals matched between builds.
 
 ### Inputs and reference settings
 

@@ -1,6 +1,6 @@
 # nvichip
 
-nvichip aligns trimmed ChIP-seq reads on an NVIDIA GPU and calls peaks in the same process. It reads single-end or paired-end FASTQ and a Bowtie2 index. You can write just the peaks or keep SAM or BAM alignments too.
+nvichip aligns trimmed ChIP-seq reads and calls peaks on an NVIDIA GPU. It accepts single-end or paired-end FASTQ and a Bowtie2 index. Write just the peaks or keep SAM or BAM alignments too.
 
 ## Install
 
@@ -16,7 +16,7 @@ export PATH="$HOME/.local/bin:$PATH"
 nvichip --version
 ```
 
-The build targets the local GPU. It installs the executable in `~/.local/bin`. See [build options](docs/usage.md#build-options) for a custom CUDA path, another GPU or a minimal build.
+This installs `nvichip` in `~/.local/bin` for the local GPU. See [build options](docs/usage.md#build-options) for a custom CUDA path, another GPU or a minimal build.
 
 ## Call peaks
 
@@ -38,15 +38,17 @@ These examples write `acetylation/peaks.narrowPeak` and `methylation/peaks.broad
 - Add `-S reads.sam` or `--emit-bam reads.bam` to keep unfiltered alignments.
 - Use `--extsize N` for a known single-end fragment length. Otherwise nvichip estimates it for narrow peaks.
 
-nvichip supports a subset of Bowtie2 and MACS3 options. It reports one placement and accepts concordant forward/reverse pairs. See the [command guide](docs/usage.md) for existing BAM files, batch runs, filtering and limitations. Run `nvichip --help` for the option list.
+Run `nvichip --help` for supported options. The [command guide](docs/usage.md) covers `nvichip bowtie2`, `nvichip macs3 callpeak`, batch runs and differences from the original tools.
 
 ## Performance
 
-We timed trimmed, compressed mouse FASTQ through the final peak file on an RTX 4090 and a Core i9-14900KF. Peak Jaccard measures the fraction of covered bases shared by both peak sets.
+We timed Bowtie2, samtools and MACS3 on a Core i9-14900KF and `nvichip run --peaks-only` on an RTX 4090. Both workflows started with the same trimmed, compressed mouse FASTQ.
 
-| Input | Bowtie2, samtools and MACS3 | nvichip | Speedup | Peak Jaccard |
+| Input | CPU | Earlier GPU build | Public build on a busy GPU | Peak Jaccard |
 |---|---:|---:|---:|---:|
-| 29.29 million single-end reads | 503.81 s | 4.45 s | 113× | 99.79% |
-| 9.44 million read pairs | 1,377.70 s | 6.27 s | 220× | 98.47% |
+| 29.29 million single-end reads | 503.81 s | 4.45 s, 113× | 4.74 s, 106× | 99.79% |
+| 9.44 million read pairs | 1,377.70 s | 6.27 s, 220× | 14.62 s, 94× | 98.47% |
 
-The CPU time includes intermediate files and quality checks. The GPU time is the median of three `--peaks-only` runs. We used both libraries during development. All 31 paired-end reference peaks overlapped a GPU peak, and 15 matched both boundaries. See the [benchmark methods, raw times and agreement checks](BENCHMARKS.md).
+The CPU workflow wrote intermediate files and quality reports. Each GPU time is the median of three runs. Another job shared the GPU during the second series. Both builds produced identical peak files.
+
+Peak Jaccard measures the fraction of covered bases shared by both peak sets. We used both libraries during development. All 31 paired-end reference peaks overlapped a GPU peak. Fifteen matched both boundaries. See [raw times, settings and agreement checks](BENCHMARKS.md).
