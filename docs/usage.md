@@ -54,6 +54,8 @@ The `bowtie2` subcommand is optional when the command starts with alignment opti
 
 The GPU searches at most 16 seeds per strand. With `-N 1`, a missing exact seed can use the rarest interval found with one substitution. The paired search prioritizes whole-read matches. For dense end-to-end paired search, `--very-sensitive` uses up to 64 candidates per mate, including up to 20 further seed extensions.
 
+In end-to-end mode, if only one mate has too many exact hits to list, nvichip first checks the other mate’s perfect matches for competing pairs. If both lists exceed the search budget, nvichip assigns MAPQ 1 to any perfect pair it finds. Such pairs fail the default MAPQ 30 filter.
+
 The [paired search in Bowtie2](https://github.com/BenLangmead/bowtie2/blob/v2.5.5/aligner_sw_driver.cpp#L2428-L2454) informed the threshold for competing alignments. Search order, tie breaking, gap placement and mapping quality can differ. Under default scoring, an identical substitution in both overlapping mates can increase mapping quality if both mates score poorly at the competing placement. This leaves the alignment scores and mismatch tags intact. Check the [agreement results](../BENCHMARKS.md) before choosing a mapping quality threshold.
 
 ## Filter and call peaks
@@ -74,22 +76,20 @@ Duplicate selection groups single reads by strand and 5' coordinate and pairs by
 
 ### Refine paired-end peaks
 
-Refinement works with paired end-to-end `run` and all-paired `batch` inputs. Use regular FASTQ files that nvichip can read twice. The following example writes peaks, counts and quality metrics.
+Refinement is off by default. Use `--refine-peaks` without a value for paired end-to-end `run` or all-paired `batch` inputs. It requires an HTSlib build, `bowtie2` on `PATH`, a complete Bowtie2 index and regular FASTQ files that nvichip can read twice.
 
 ```bash
 nvichip run -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz \
   --very-sensitive --refine-peaks -p 14 -o refined
 ```
 
-nvichip calls preliminary peaks on the GPU. It extends each interval to cover the fragment span limit, peak gap, broad extension and half the local background window where applicable. It selects treatment and control pairs whose initial alignment overlaps those regions.
+nvichip calls preliminary peaks on the GPU. It pads each interval by the largest applicable distance among the fragment span limit, peak gap, broad extension and half the local background window.
 
-- `--refine-peaks` uses Bowtie2 to recheck pairs passing the MAPQ cutoff. Below the cutoff it skips duplicates slated for removal and keeps pairs with MAPQ at least 10 or an alignment score within one maximum mismatch penalty of perfect.
-- `--refine-peaks=gpu` selects the same pairs. It keeps the index on the GPU and searches for competing placements even after a unique exact match or two direct pair matches. It preserves the original pair numbers for tie breaking. The CPU still decompresses the input. This mode works without HTSlib or the Bowtie2 executable.
-- `--refine-peaks=all` uses Bowtie2 to recheck every mapped pair in those regions. This can take much longer in repetitive regions or libraries with many peaks.
+Bowtie2 realigns every mapped treatment and control pair that overlaps these regions against the full genome, including low-MAPQ pairs and duplicates. Set the number of Bowtie2 threads with `-p`. Unmapped pairs and pairs placed elsewhere stay unchanged. The cost grows with the number of pairs in the padded regions.
 
-The two Bowtie2 modes require a complete index, an HTSlib build and `bowtie2` on `PATH`. Set the number of Bowtie2 threads with `-p`. All modes realign the selected pairs against the full genome, then repeat duplicate marking, filtering and peak calling across the entire library before masking. Unmapped pairs and pairs placed outside the selected regions stay unchanged. No reference peak file is needed.
+nvichip then repeats duplicate marking, filtering and peak calling across the entire library before masking. No reference peak file is needed.
 
-Allow about 36 bytes of extra host memory per input pair, plus temporary buffers and the chosen aligner's index. Omit `--peaks-only` to see `refinement_backend`, `rechecked_pairs`, `rechecked_control_pairs` and `refinement_s` under `alignment` in `metrics.json`. The alignment stage counts describe the initial GPU search. Mapped totals and downstream metrics reflect the final placements. With `run`, use `--emit-cgf` to export the final fragments. Refinement cannot be combined with `-S` or `--emit-bam`.
+Allow about 36 bytes of extra host memory per input pair, plus temporary buffers and the Bowtie2 index. Omit `--peaks-only` to see `refinement_backend`, `rechecked_pairs`, `rechecked_control_pairs` and `refinement_s` under `alignment` in `metrics.json`. The alignment stage counts describe the initial GPU search. Mapped totals and downstream metrics reflect the final placements. With `run`, use `--emit-cgf` to export the final fragments. Refinement cannot be combined with `-S` or `--emit-bam`.
 
 ### Existing alignments and fragments
 

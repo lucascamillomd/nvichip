@@ -82,8 +82,7 @@ public:
     ~PairedFastqReader();
 
     // Read up to max_pairs into b1 and b2 concurrently. Returns pair count (0 on EOF).
-    uint32_t next_batch(ReadBatch& b1, ReadBatch& b2, uint32_t max_pairs,
-                        std::span<const uint32_t> selected = {});
+    uint32_t next_batch(ReadBatch& b1, ReadBatch& b2, uint32_t max_pairs);
 
 private:
     std::unique_ptr<FastqReader> r1_;
@@ -101,10 +100,8 @@ public:
         ReadBatch first, second;
     };
 
-    // A nonempty selection replays paired reads in increasing order after
-    // --skip. Its storage must outlive the pipeline, including the I/O thread.
     FastqPipeline(const AlignConfig& config, const std::vector<std::string>& first,
-                  const std::vector<std::string>& second = {}, std::span<const uint32_t> selected = {});
+                  const std::vector<std::string>& second = {});
     ~FastqPipeline();
     FastqPipeline(const FastqPipeline&) = delete;
     FastqPipeline& operator=(const FastqPipeline&) = delete;

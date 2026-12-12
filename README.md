@@ -34,7 +34,7 @@ nvichip run -x genome -U chip.fastq.gz --control-u input.fastq.gz \
 
 The first command writes `peaks.narrowPeak`, `metrics.json` and `per_peak_counts.tsv` in `acetylation/`. The second writes only `methylation/peaks.broadPeak`. For paired controls, pass `--control-1` and `--control-2`.
 
-- For closer agreement with Bowtie2 on paired reads, add [`--refine-peaks`](docs/usage.md#refine-paired-end-peaks). Use `--refine-peaks=gpu` for a GPU recheck without the Bowtie2 executable.
+- For closer agreement with Bowtie2, add [`--refine-peaks`](docs/usage.md#refine-paired-end-peaks). It realigns every mapped pair near preliminary peaks on the CPU and can take much longer.
 - To save alignments, omit refinement and add `-S reads.sam` or `--emit-bam reads.bam`. Use `--emit-cgf` to save filtered fragments with or without refinement.
 - Use `--extsize N` for a known single-end fragment length. Otherwise nvichip estimates it for narrow peaks.
 
@@ -44,22 +44,25 @@ Run `nvichip --help` for supported options. The [command guide](docs/usage.md) c
 
 We tested two mouse libraries on Ubuntu 22.04 under WSL 2. The workstation had an **Intel Core i9-14900KF** with 24 cores and 32 threads, **64 GiB of RAM** and an **NVIDIA GeForce RTX 4090** with 24 GB of VRAM.
 
-Both workflows started with the same trimmed, gzipped FASTQ files. With peaks and QC, nvichip took **4.51 s for 29.29 million single-end reads** and **13.04 s for 9.44 million pairs**. The peaks-only medians were within 0.01 s of these times.
+Both workflows started with the same trimmed, gzipped FASTQ files. With peaks and QC, nvichip took **4.70 s for 29.29 million single-end reads** and **13.05 s for 9.44 million pairs**. Peaks alone took 4.53 s and 12.90 s.
 
-![Peaks and QC ran 112.6× faster for single-end reads and 107.3× faster for pairs. All modes found all 31 paired-end reference peaks. Both boundaries matched for 15 by default, 16 with GPU refinement, 25 with selective Bowtie2 refinement and 27 with all nearby pairs rechecked.](docs/performance.svg)
+![Peaks and QC ran 108.1× faster for single-end reads and 107.2× faster for pairs. All 31 paired-end reference peaks overlapped a call. Both boundaries matched for 15 peaks by default and 27 after refinement. Summit positions matched for 26 and 29 peaks.](docs/performance.svg)
 
 Speedup compares the median of four nvichip runs with one recorded Tree of Life Clock (ToLC) run per library using Bowtie2, samtools and MACS3 through QC measurement. The CPU workflow also wrote alignments and additional QC reports. nvichip reports alignment, depth, duplicates, complexity and FRiP, but does not write ToLC’s full QC bundle.
 
 ### Paired-end refinement
 
-Both selective modes realigned 34,101 pairs (0.36%) near preliminary peaks. Choose `--refine-peaks` for closer agreement with Bowtie2. The GPU recheck was faster and corrected one additional interval on this sample.
+In a [separate run with QC](docs/refinement-runs.csv), `--refine-peaks` sent 999,696 of 9,442,493 pairs to Bowtie2. Both runs found all 31 reference peaks.
 
-| Mode | Peaks and QC | Speedup | Base-pair Jaccard | Exact intervals |
+| Mode | Peaks and QC | Base-pair Jaccard | Exact intervals | Exact summits |
 |---|---:|---:|---:|---:|
-| Default | 13.04 s | 107.3× | 98.38% | 15/31 |
-| `--refine-peaks=gpu` | 15.34 s | 91.2× | 98.59% | 16/31 |
-| `--refine-peaks` | 19.34 s | 72.3× | 99.74% | 25/31 |
+| Default | 12.99 s | 98.39% | 15/31 | 26/31 |
+| `--refine-peaks` | 197.48 s | 99.86% | 27/31 | 29/31 |
 
-Jaccard measures shared bases divided by the bases in either peak set. Exact intervals match both coordinates on the same contig. In a separate peaks-only run, `--refine-peaks=all` rechecked 999,702 pairs in a total of 213.94 s and matched 27/31 intervals.
+An exact interval needs both boundaries to match. By default, boundaries moved 3.05 bp on average and 11 of the 16 shifted intervals kept the same summit. Jaccard measures how much of the combined peak area the two workflows share.
 
-We used both libraries during development. The paired H3K27ac sample had just 31 peaks and 0.045% FRiP. See the [benchmark methods](BENCHMARKS.md) and [individual runs](docs/qc-runs.csv) before applying these results to other libraries.
+We used both libraries during development. The paired H3K27ac sample had just 31 peaks and 0.045% FRiP. Agreement alone cannot establish which peaks are biologically more accurate.
+
+### Alignment accuracy
+
+On [600,000 simulated pairs with known origins](BENCHMARKS.md#alignment-against-known-origins), nvichip retained 2,478 more correctly placed pairs than Bowtie2 at MAPQ 30. It retained 217 incorrectly placed pairs and Bowtie2 retained 214. See the [benchmark methods](BENCHMARKS.md) and [individual timings](docs/qc-runs.csv).

@@ -58,9 +58,8 @@ Inputs and outputs
   -S, --emit-sam FILE       SE or PE SAM output, - for stdout (default in bowtie2 mode)
   --emit-bam FILE           Unsorted BAM instead of SAM, - for stdout (requires HTSlib)
   --peaks-only              Write only the retained peak file and any explicitly requested export
-  --refine-peaks[=all|gpu]  Recheck pairs near preliminary peaks, then call again (paired end-to-end)
-                            Default uses Bowtie2. =all includes weak and duplicate pairs in Bowtie2
-                            =gpu checks competitors on the GPU without Bowtie2 or HTSlib
+  --refine-peaks            Realign every mapped pair near preliminary peaks with Bowtie2, then call again
+                            Paired end-to-end run or batch. Requires HTSlib and bowtie2 on PATH
   --quiet                   Suppress progress and summary messages
   --xeq                     Use = and X for matches and substitutions in CIGAR
   --no-unal --no-hd --no-sq Suppress unmapped records, the header, or reference lines
@@ -266,11 +265,7 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (arg == "--refine-peaks") {
             if (a.subcmd != "run" && a.subcmd != "batch")
                 throw std::runtime_error("--refine-peaks requires run or batch");
-            if (!attached) a.refinement = PeakRefinement::Selective;
-            else if (*attached == "all") a.refinement = PeakRefinement::All;
-            else if (*attached == "gpu") a.refinement = PeakRefinement::Gpu;
-            else throw std::runtime_error("Use --refine-peaks, --refine-peaks=all or --refine-peaks=gpu");
-            attached.reset();
+            a.refine_peaks = true;
         }
         else if (arg == "--quiet") a.quiet = true;
         else if (arg == "--profile") a.align.profile = true;
@@ -561,14 +556,13 @@ CliArgs parse_cli(int argc, char** argv) {
     if (a.name.empty() || a.name.find_first_of("/\t\r\n") != std::string::npos)
         throw std::runtime_error("Invalid output name, use --outdir for the directory");
     a.align.paired = !a.r1_files.empty() || !a.r2_files.empty();
-    if (a.refinement != PeakRefinement::Off) {
+    if (a.refine_peaks) {
         if ((a.subcmd == "run" && !a.align.paired) || mode != AlignMode::EndToEnd)
             throw std::runtime_error("--refine-peaks requires paired-end reads in end-to-end mode");
         if (a.align.emit_sam)
             throw std::runtime_error("--refine-peaks cannot export first-pass SAM or BAM. Use --emit-cgf for refined fragments");
 #ifndef NVICHIP_HTS
-        if (a.refinement != PeakRefinement::Gpu)
-            throw std::runtime_error("--refine-peaks requires HTSlib and bowtie2 on PATH, or use --refine-peaks=gpu");
+        throw std::runtime_error("--refine-peaks requires HTSlib and bowtie2 on PATH");
 #endif
     }
     if (a.subcmd != "batch") resolve_presets(a);

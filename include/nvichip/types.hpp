@@ -242,7 +242,6 @@ struct AlignStats {
     int64_t mate_rescued = 0;           // PE pairs rescued via anchored mate DP
     int64_t rechecked_pairs = 0;        // Pairs realigned after preliminary peak calling
     int64_t rechecked_control_pairs = 0;
-    bool gpu_refinement = false;
     double refinement_time_s = 0.0;
     int64_t unmapped = 0;
     int64_t duplicate_fragments = 0;

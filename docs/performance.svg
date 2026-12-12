@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="940" height="653" viewBox="0 0 940 653"
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="673" viewBox="0 0 940 673"
      role="img" aria-labelledby="title description">
   <title id="title">Time from trimmed FASTQ to peaks and QC, and agreement with Bowtie2 and MACS3</title>
-  <desc id="description">Default nvichip completed single-end and paired-end peaks and QC in 4.51 s and 13.04 s. The CPU workflow also writes alignments and more QC fields. All modes recovered all 31 paired-end peaks. Exact intervals numbered 15 by default, 16 with GPU refinement, 25 with selective Bowtie2 refinement and 27 after Bowtie2 checked all nearby pairs.</desc>
+  <desc id="description">Median times with QC were 4.70 seconds for single reads and 13.05 seconds for pairs. Among 31 paired-end peaks, 15 intervals and 26 summits matched by default. After Bowtie2 refinement 27 intervals and 29 summits matched.</desc>
   <style>
     text { font: 16px system-ui, sans-serif; font-variant-numeric: tabular-nums; fill: #172b43 }
     .paper { fill: #f7f9fc }
@@ -31,7 +31,7 @@
       .far { fill: #46586d }
     }
   </style>
-  <rect class="paper" width="940" height="653" rx="14"/>
+  <rect class="paper" width="940" height="673" rx="14"/>
 
   <!-- Peaks and QC. The x coordinate is 183 + 96 log10(seconds). -->
   <text class="title" x="24" y="39">Time to peaks and QC</text>
@@ -48,15 +48,15 @@
   <g transform="translate(0 106)">
     <text class="bold" x="24" y="-8">Single-end</text>
     <text class="muted" x="24" y="14">29.29M reads</text>
-    <path class="link" d="M245.78 0H442.72"/>
-    <circle class="teal" cx="245.78" cy="0" r="8"/>
+    <path class="link" d="M247.49 0H442.72"/>
+    <circle class="teal" cx="247.49" cy="0" r="8"/>
     <path class="cpu" d="M442.72 -10l10 10-10 10-10-10z"/>
     <g class="times" text-anchor="middle">
-      <text class="bold teal" x="245.78" y="-17">4.51 s</text>
+      <text class="bold teal" x="247.49" y="-17">4.70 s</text>
       <text class="bold cpu" x="442.72" y="-17">507.49 s</text>
     </g>
     <g text-anchor="end">
-      <text class="bold teal" x="658" y="2">112.6×</text>
+      <text class="bold teal" x="658" y="2">108.1×</text>
       <text class="bold" x="769" y="2">99.79%</text>
       <text class="bold" x="915" y="2">97.35%</text>
     </g>
@@ -64,16 +64,16 @@
   <g transform="translate(0 173)">
     <text class="bold" x="24" y="-8">Paired-end</text>
     <text class="muted" x="24" y="14">9.44M pairs</text>
-    <path class="link" d="M290.07 0H484.99"/>
-    <circle class="teal" cx="290.07" cy="0" r="8"/>
+    <path class="link" d="M290.09 0H484.99"/>
+    <circle class="teal" cx="290.09" cy="0" r="8"/>
     <path class="cpu" d="M484.99 -10l10 10-10 10-10-10z"/>
     <g class="times" text-anchor="middle">
-      <text class="bold teal" x="290.07" y="-17">13.04 s</text>
+      <text class="bold teal" x="290.09" y="-17">13.05 s</text>
       <text class="bold cpu" x="484.99" y="-17">1,398.75 s</text>
     </g>
     <g text-anchor="end">
-      <text class="bold teal" x="658" y="2">107.3×</text>
-      <text class="bold" x="769" y="2">98.38%</text>
+      <text class="bold teal" x="658" y="2">107.2×</text>
+      <text class="bold" x="769" y="2">98.39%</text>
       <text class="bold" x="915" y="2">48.39%</text>
     </g>
   </g>
@@ -86,77 +86,72 @@
   <text class="muted" x="24" y="221">Log scale</text>
   <path class="grid" d="M24 245h892"/>
 
-  <!-- Each column is one reference peak in file order.
-       Classify by the larger absolute difference between corresponding endpoints. -->
-  <text class="title" x="24" y="284">Paired-end refinement</text>
+  <text class="title" x="24" y="284">Paired-end peak positions</text>
   <text class="muted" x="915" y="283" text-anchor="end">H3K27ac · 9.44M pairs · 31 reference peaks</text>
   <rect class="match" x="24" y="304" width="12" height="16" rx="2"/>
-  <text x="45" y="318">Both ends exact</text>
-  <rect class="near" x="208" y="304" width="12" height="16" rx="2"/>
-  <text x="229" y="318">Off by 1 bp</text>
-  <rect class="far" x="358" y="304" width="12" height="16" rx="2"/>
-  <text x="379" y="318">Off by 2 bp or more</text>
-  <text class="muted" x="24" y="356">Mode</text>
-  <text class="muted" x="211" y="356">One column per reference peak</text>
+  <text x="45" y="318">Exact</text>
+  <rect class="near" x="125" y="304" width="12" height="16" rx="2"/>
+  <text x="146" y="318">Off by 1 bp</text>
+  <rect class="far" x="282" y="304" width="12" height="16" rx="2"/>
+  <text x="303" y="318">Off by 2 bp or more</text>
   <g text-anchor="end">
-    <text class="muted" x="614" y="356">Exact</text>
-    <text class="muted" x="711" y="356">Jaccard</text>
-    <text class="muted" x="823" y="356">Mean shift</text>
+    <text class="muted" x="650" y="356">Exact peaks</text>
+    <text class="muted" x="790" y="356">Mean shift</text>
     <text class="muted" x="915" y="356">Max shift</text>
   </g>
+  <!-- Same reference peak order in all four rows. -->
+  <text class="bold" x="24" y="356">Both boundaries</text>
+  <text class="muted" x="211" y="356">One column per reference peak</text>
+  <text class="bold" x="24" y="500">Summit</text>
   <g transform="translate(0 390)">
     <text x="24" y="6" class="bold">Default</text>
     <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM501 -13h8v26h-8z"/>
     <path class="near" d="M281 -13h8v26h-8zM421 -13h8v26h-8z"/>
     <path class="far" d="M231 -13h8v26h-8zM371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM411 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8zM511 -13h8v26h-8z"/>
     <g text-anchor="end">
-      <text x="614" y="-1" class="bold">48.39%</text>
-      <text x="614" y="18" class="muted">15/31</text>
-      <text x="711" y="6" class="bold">98.38%</text>
-      <text x="823" y="6" class="bold">3.06 bp</text>
+      <text x="650" y="-1" class="bold">48.39%</text>
+      <text x="650" y="18" class="muted">15/31</text>
+      <text x="790" y="6" class="bold">3.05 bp</text>
       <text x="915" y="6" class="bold">36 bp</text>
     </g>
   </g>
-  <g transform="translate(0 447)">
-    <text x="24" y="6" class="option">--refine-peaks=gpu</text>
-    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM501 -13h8v26h-8z"/>
-    <path class="near" d="M281 -13h8v26h-8zM421 -13h8v26h-8z"/>
-    <path class="far" d="M371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM411 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8zM511 -13h8v26h-8z"/>
-    <g text-anchor="end">
-      <text x="614" y="-1" class="bold">51.61%</text>
-      <text x="614" y="18" class="muted">16/31</text>
-      <text x="711" y="6" class="bold">98.59%</text>
-      <text x="823" y="6" class="bold">2.66 bp</text>
-      <text x="915" y="6" class="bold">36 bp</text>
-    </g>
-  </g>
-  <g transform="translate(0 504)">
+  <g transform="translate(0 444)">
     <text x="24" y="6" class="option">--refine-peaks</text>
-    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM391 -13h8v26h-8zM421 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM471 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8zM501 -13h8v26h-8zM511 -13h8v26h-8z"/>
-    <path class="near" d="M381 -13h8v26h-8zM401 -13h8v26h-8z"/>
-    <path class="far" d="M281 -13h8v26h-8zM371 -13h8v26h-8zM411 -13h8v26h-8zM461 -13h8v26h-8z"/>
-    <g text-anchor="end">
-      <text x="614" y="-1" class="bold">80.65%</text>
-      <text x="614" y="18" class="muted">25/31</text>
-      <text x="711" y="6" class="bold">99.74%</text>
-      <text x="823" y="6" class="bold">0.48 bp</text>
-      <text x="915" y="6" class="bold">12 bp</text>
-    </g>
-  </g>
-  <g transform="translate(0 561)">
-    <text x="24" y="6" class="option">--refine-peaks=all</text>
     <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM421 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM471 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8zM501 -13h8v26h-8zM511 -13h8v26h-8z"/>
     <path class="near" d="M281 -13h8v26h-8zM401 -13h8v26h-8z"/>
     <path class="far" d="M411 -13h8v26h-8zM461 -13h8v26h-8z"/>
     <g text-anchor="end">
-      <text x="614" y="-1" class="bold">87.10%</text>
-      <text x="614" y="18" class="muted">27/31</text>
-      <text x="711" y="6" class="bold">99.86%</text>
-      <text x="823" y="6" class="bold">0.26 bp</text>
+      <text x="650" y="-1" class="bold">87.10%</text>
+      <text x="650" y="18" class="muted">27/31</text>
+      <text x="790" y="6" class="bold">0.26 bp</text>
       <text x="915" y="6" class="bold">6 bp</text>
     </g>
   </g>
-  <path class="grid" d="M24 418h892M24 475h892M24 532h892M24 593h892"/>
-  <text class="muted" x="24" y="617">Each block shows the larger shift at either end. Mean and maximum use all 62 absolute boundary differences.</text>
-  <text class="muted" x="24" y="639">Times use four nvichip runs (median) and one CPU run. The CPU wrote alignments and extra QC reports.</text>
+  <g transform="translate(0 531)">
+    <text x="24" y="6" class="bold">Default</text>
+    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM281 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM411 -13h8v26h-8zM421 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM491 -13h8v26h-8zM501 -13h8v26h-8zM511 -13h8v26h-8z"/>
+    <path class="near" d=""/>
+    <path class="far" d="M371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM481 -13h8v26h-8z"/>
+    <g text-anchor="end">
+      <text x="650" y="-1" class="bold">83.87%</text>
+      <text x="650" y="18" class="muted">26/31</text>
+      <text x="790" y="6" class="bold">28.68 bp</text>
+      <text x="915" y="6" class="bold">475 bp</text>
+    </g>
+  </g>
+  <g transform="translate(0 585)">
+    <text x="24" y="6" class="option">--refine-peaks</text>
+    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM281 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM381 -13h8v26h-8zM401 -13h8v26h-8zM411 -13h8v26h-8zM421 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8zM501 -13h8v26h-8zM511 -13h8v26h-8z"/>
+    <path class="near" d=""/>
+    <path class="far" d="M371 -13h8v26h-8zM391 -13h8v26h-8z"/>
+    <g text-anchor="end">
+      <text x="650" y="-1" class="bold">93.55%</text>
+      <text x="650" y="18" class="muted">29/31</text>
+      <text x="790" y="6" class="bold">4.61 bp</text>
+      <text x="915" y="6" class="bold">103 bp</text>
+    </g>
+  </g>
+  <path class="grid" d="M24 417h892M24 472h892M24 558h892M24 615h892"/>
+  <text class="muted" x="24" y="638">Boundary colors show the larger shift at either end. Statistics use all 62 boundaries or all 31 summits.</text>
+  <text class="muted" x="24" y="659">Times use four default nvichip runs (median) and one CPU run. The CPU wrote alignments and extra QC reports.</text>
 </svg>

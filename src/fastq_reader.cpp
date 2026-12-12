@@ -262,19 +262,6 @@ struct FastqReader::Impl {
         return false;
     }
 
-    Record replay(uint32_t id) {
-        const uint64_t target = options.skip + id;
-        if (target < options.skip || target < replay_position || id >= options.upto)
-            throw std::runtime_error("Invalid FASTQ replay order or range");
-        Record r;
-        while (replay_position <= target) {
-            if (!next_record(r)) throw std::runtime_error("FASTQ ended during paired peak refinement");
-            ++record_no;
-            ++replay_position;
-        }
-        return r;
-    }
-
     void append(ReadBatch& batch, Record r) {
         if (r.header.size() < 2 || r.header[0] != '@' || static_cast<unsigned char>(r.header[1]) <= ' ')
             fail("expected @ followed by a read name");
@@ -408,7 +395,15 @@ std::vector<std::string> FastqReader::copy_selected(std::span<const uint32_t> or
     std::vector<std::string> names;
     names.reserve(ordinals.size());
     for (uint32_t id : ordinals) {
-        const Record r = impl_->replay(id);
+        const uint64_t target = impl_->options.skip + id;
+        if (target < impl_->options.skip || target < impl_->replay_position || id >= impl_->options.upto)
+            throw std::runtime_error("Invalid FASTQ replay order or range");
+        Record r;
+        while (impl_->replay_position <= target) {
+            if (!impl_->next_record(r)) throw std::runtime_error("FASTQ ended during paired peak refinement");
+            ++impl_->record_no;
+            ++impl_->replay_position;
+        }
         if (!r.header.starts_with('@') || !r.separator.starts_with('+') || r.seq.size() != r.qual.size())
             throw std::runtime_error("FASTQ changed during paired peak refinement");
         // Bowtie2 uses the full name, including the comment, to break ties.
@@ -455,28 +450,16 @@ PairedFastqReader::PairedFastqReader(const std::vector<std::string>& r1_paths,
 
 PairedFastqReader::~PairedFastqReader() = default;
 
-uint32_t PairedFastqReader::next_batch(ReadBatch& b1, ReadBatch& b2, uint32_t max_pairs,
-                                       std::span<const uint32_t> selected) {
-    if (selected.size() > max_pairs) throw std::invalid_argument("Replay exceeds the paired batch size");
+uint32_t PairedFastqReader::next_batch(ReadBatch& b1, ReadBatch& b2, uint32_t max_pairs) {
     // The caller already runs on the pipeline's I/O thread. Only R1 needs a worker.
-    auto read = [&](FastqReader& source, ReadBatch& batch) {
-        if (selected.empty()) {
-            source.next_batch(batch, max_pairs);
-            return;
-        }
-        auto& impl = *source.impl_;
-        batch.clear();
-        impl.pair_names.clear();
-        for (auto id : selected) impl.append(batch, impl.replay(id));
-    };
     std::exception_ptr error;
     std::jthread worker;
     if (parallel_) worker = std::jthread([&] {
-        try { read(*r1_, b1); }
+        try { r1_->next_batch(b1, max_pairs); }
         catch (...) { error = std::current_exception(); }
     });
-    else read(*r1_, b1);
-    read(*r2_, b2);
+    else r1_->next_batch(b1, max_pairs);
+    r2_->next_batch(b2, max_pairs);
     if (worker.joinable()) worker.join();
     if (error) std::rethrow_exception(error);
     if (b1.count != b2.count) {
@@ -508,7 +491,6 @@ struct FastqPipeline::Impl {
     std::vector<Slot> slots;
     uint32_t capacity;
     uint64_t skip, remaining;
-    std::span<const uint32_t> selection;
     std::unique_ptr<FastqReader> single;
     std::unique_ptr<PairedFastqReader> pair;
     std::counting_semaphore<9> free_slots{0}; // one extra permit for shutdown
@@ -518,10 +500,9 @@ struct FastqPipeline::Impl {
     std::jthread worker;
 
     Impl(const AlignConfig& config, const std::vector<std::string>& first,
-         const std::vector<std::string>& second, std::span<const uint32_t> selected) : selection(selected) {
-        if (!selection.empty() && second.empty()) throw std::invalid_argument("Replay requires paired input");
-        skip = selection.empty() ? config.input.skip : 0;
-        remaining = selection.empty() ? config.input.upto : selection.size();
+         const std::vector<std::string>& second) {
+        skip = config.input.skip;
+        remaining = config.input.upto;
         const int requested = config.batch_size > 0 ? config.batch_size : 524288;
         capacity = second.empty() ? requested : std::min(requested, 262144);
         if (second.empty())
@@ -569,11 +550,6 @@ struct FastqPipeline::Impl {
         const auto start = Clock::now();
         auto read_up_to = [&](uint64_t n) {
             const uint32_t limit = std::min<uint64_t>(capacity, n);
-            if (!selection.empty()) {
-                auto ids = selection.first(limit);
-                selection = selection.subspan(limit);
-                return pair->next_batch(slot.data.first, slot.data.second, limit, ids);
-            }
             return pair ? pair->next_batch(slot.data.first, slot.data.second, limit)
                         : single->next_batch(slot.data.first, limit);
         };
@@ -606,8 +582,8 @@ struct FastqPipeline::Impl {
 };
 
 FastqPipeline::FastqPipeline(const AlignConfig& config, const std::vector<std::string>& first,
-                             const std::vector<std::string>& second, std::span<const uint32_t> selected)
-    : impl_(std::make_unique<Impl>(config, first, second, selected)) {}
+                             const std::vector<std::string>& second)
+    : impl_(std::make_unique<Impl>(config, first, second)) {}
 FastqPipeline::~FastqPipeline() = default;
 const FastqPipeline::Batch* FastqPipeline::next(double& io_seconds) { return impl_->next(io_seconds); }
 uint32_t FastqPipeline::capacity() const { return impl_->capacity; }

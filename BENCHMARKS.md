@@ -6,25 +6,21 @@ We tested two mouse libraries on an RTX 4090 (24 GB) and a Core i9-14900KF (24 c
 
 | Input and mode | nvichip peaks only | nvichip with QC | CPU with QC | Speedup with QC | Using earlier CPU stages¹ |
 |---|---:|---:|---:|---:|---:|
-| Single-end, default | 4.51 s | 4.51 s | 507.493 s | 112.6× | 111.8× |
-| Paired-end, default | 13.05 s | 13.04 s | 1,398.753 s | 107.3× | 105.7× |
-| Paired-end, `--refine-peaks=gpu` | — | 15.34 s | 1,398.753 s | 91.2× | 89.8× |
-| Paired-end, `--refine-peaks` | — | 19.34 s | 1,398.753 s | 72.3× | 71.2× |
+| Single-end, default | 4.53 s | 4.70 s | 507.493 s | 108.1× | 107.3× |
+| Paired-end, default | 12.90 s | 13.05 s | 1,398.753 s | 107.2× | 105.6× |
 
 ¹ The last column divides the [CPU time through peak calling](#inputs-and-reference-settings) by the nvichip time with QC. The speedup column includes the CPU's separate QC stage. We checked the paired-end peak-calling log and corrected its time from 97.113 to 97.123 s.
 
-We timed both output options for the default modes. Median times differed by less than 0.01 s in each case, well within the variation between runs. The two refinement modes were timed with QC only in this session.
+The [16 runs](docs/qc-runs.csv) alternate peaks alone and peaks with QC. Each time is the median of four fresh processes, reversing the order each round. Files may have been in the OS cache. Starting GPU load ranged from 49% to 97%. We built with HTSlib 1.20 and libdeflate 1.22. Paired runs used `--very-sensitive -p 14`. See the [separate refinement comparison](#paired-end-refinement) for the optional Bowtie2 pass.
 
-The [24 timed runs](docs/qc-runs.csv) record process wall time, launch order, starting GPU load and SHA-256 checksums. Each nvichip time is the median of four fresh processes, reversing the order each round. The files may have been in the OS cache. The starting GPU load ranged from 69% to 99%. We built with HTSlib 1.20 and libdeflate 1.22. Paired runs used `--very-sensitive -p 14`. The Bowtie2 recheck used 2.5.5.
-
-The default `run` writes peaks, `metrics.json` and `per_peak_counts.tsv`. The QC run also writes any masked peaks. It includes alignment rate, usable and duplicate counts, library complexity (NRF, PBC1 and PBC2), peak counts, fraction of reads in peaks (FRiP) and strand correlation for the single-end sample. It writes no SAM or BAM. For both libraries, `--peaks-only` produced the same retained peaks as the default. In all four modes, the GPU overlap counts, per-peak files and non-timing QC fields matched the previous host calculation.
+The default `run` writes peaks, `metrics.json`, `per_peak_counts.tsv` and any masked peaks. It reports alignment rate, usable and duplicate counts, library complexity (NRF, PBC1 and PBC2), peak counts, fraction of reads in peaks (FRiP) and strand correlation for the single-end sample. It writes no SAM or BAM. All eight runs for each library produced identical retained peak files. Per-peak counts and non-timing QC fields matched across the four QC runs.
 
 The CPU comparison uses one recorded Tree of Life Clock (ToLC) workflow per library. We summed successful stage times through `measure_qc`, including alignment files and container overhead. The CPU also measures fragment sizes and coverage by genomic region. nvichip does not produce ToLC's `measurements.json` or `peak_bundle.json`. These ratios compare the two workflows through their respective QC outputs. Neither includes downstream assessment or embedding.
 
 | Library | CPU FRiP | Default nvichip FRiP | nvichip peaks | CPU peaks |
 |---|---:|---:|---:|---:|
 | Single-end | 9.2260% | 9.2276% | 30,194 | 30,187 |
-| Paired-end | 0.0462% | 0.0450% | 31 | 31 |
+| Paired-end | 0.0462% | 0.0449% | 31 | 31 |
 
 The paired sample falls below ToLC's relaxed FRiP threshold of 0.1% and its embedding minimum of 200 peaks in both workflows. Agreement on these 31 peaks says little about other libraries.
 
@@ -88,32 +84,65 @@ Base-pair Jaccard divides the intersection of covered bases by their union. The 
 
 The paired run retained 6,061,418 GPU fragments and 6,040,567 CPU fragments. Every reference peak overlapped a GPU peak. Sixteen had different boundaries. This library yielded just 31 peaks, so a few bases can shift the score. Compared with `7fbed24`, the new mate search changed five paired intervals. Jaccard fell from 98.47% to 98.38%. The single-end file stayed identical.
 
-### Paired-end refinement
+## Paired-end refinement
 
-On the same 9,442,493 pairs from SRR6267315, we tested [GPU and Bowtie2 refinement](docs/usage.md#refine-paired-end-peaks). nvichip selected regions from its own preliminary calls. The reference peak file was used only for evaluation. All four modes produced 31 peaks with a one-to-one overlap against the reference, so we could measure the absolute difference at each of 62 endpoints.
+[Refinement](docs/usage.md#refine-paired-end-peaks) is optional. Bowtie2 2.5.5 realigned every mapped pair overlapping the padded preliminary peaks, including weak placements and duplicates. The 10 kb local background window added 5 kb on each side. This covered 999,696 of 9,442,493 pairs (10.59%). Unmapped pairs and pairs placed outside those regions stayed unchanged. The reference peaks were used only for evaluation.
 
-| Mode | Pairs rechecked | Both ends exact | Starts exact | Ends exact | Within 1 bp | Mean difference | Largest difference |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| GPU only | 0 | 15/31 | 16/31 | 20/31 | 43/62 | 3.06 bp | 36 bp |
-| `--refine-peaks=gpu` | 34,101 | 16/31 | 18/31 | 22/31 | 45/62 | 2.66 bp | 36 bp |
-| `--refine-peaks` | 34,101 | 25/31 | 27/31 | 25/31 | 56/62 | 0.48 bp | 12 bp |
-| `--refine-peaks=all` | 999,702 | 27/31 | 27/31 | 29/31 | 58/62 | 0.26 bp | 6 bp |
-
-Both selective modes rechecked 0.36% of the library. The GPU kept its index loaded and looked for competitors to exact and directly paired hits. It retained 6,061,405 pairs. The peaks shared 11,574 of 11,739 bases with the reference (98.59% Jaccard). See the [QC timings](#peaks-and-qc-from-trimmed-fastq) for this mode. The earlier peaks-only session below tested the two Bowtie2 modes.
-
-| Mode | Filtered pairs | Shared bases | Union bases | Jaccard | Wall time | CPU workflow / wall time |
+| Mode | Peaks and QC | CPU / nvichip | Filtered pairs | Shared / union bases | Jaccard | FRiP |
 |---|---:|---:|---:|---:|---:|---:|
-| GPU only | 6,061,418 | 11,552 | 11,742 | 98.38% | 12.91 s | 106.7× |
-| `--refine-peaks` | 6,061,325 | 11,668 | 11,698 | 99.74% | 20.09 s | 68.6× |
-| `--refine-peaks=all` | 6,061,342 | 11,683 | 11,699 | 99.86% | 213.94 s | 6.4× |
+| Default | 12.99 s | 107.7× | 6,061,923 | 11,552 / 11,741 | 98.39% | 0.0449% |
+| `--refine-peaks` | 197.48 s | 7.1× | 6,061,867 | 11,683 / 11,699 | 99.86% | 0.0461% |
 
-We timed this comparison in a separate session on the same Core i9-14900KF and RTX 4090 with `--very-sensitive -p 14 --peaks-only`. The first two rows are medians of [four runs each](docs/refinement-runs.csv), reversing order each round. GPU load before launch ranged from 68% to 97%. Each mode produced identical peak files each time. The last row is one run with 71% starting load. Ratios use the recorded 1,377.713 s CPU workflow through peak calling.
+These [two runs](docs/refinement-runs.csv) used the same trimmed SRR6267315 files, `--very-sensitive -p 14` and the 1,398.753 s CPU comparison through QC. We timed each mode once in this session. GPU load was 70% before the default run and 93% before refinement. The second pass took 184.35 s.
 
-Bowtie2 2.5.5 realigned the selected pairs against the full index. The 10 kb local background window extended the search 5 kb on either side of each preliminary peak. Rechecking just 0.36% of pairs added 7.18 s to the median time. The cost can grow substantially on libraries with more peaks. Four intervals still differed even after rechecking all nearby pairs. Reads unmapped or placed elsewhere on the first pass are outside this search. These 31 peaks are a development example, too few to estimate agreement on new libraries.
+### What a boundary difference changes
 
-### Paired alignment before filtering
+Both modes found all 31 reference peaks, with one overlapping call per reference interval. We compared the absolute start and end differences across 62 boundaries. Exact intervals require both boundaries to match. An exact summit requires the same contig and genomic position, computed as the start plus the narrowPeak summit offset.
 
-We ran Bowtie2 2.5.5 and both nvichip builds on the same 200,000 GRCm39 read pairs. We used `--very-sensitive --no-mixed --no-discordant --reorder -X 500`. Both mates must map as a proper pair with MAPQ at least 30 to pass. We matched primary records by read name and input order before duplicate removal.
+| Mode | Exact intervals | Ends within 1 bp | Mean shift | Max shift | Exact summits | Same fragment count |
+|---|---:|---:|---:|---:|---:|---:|
+| Default | 15/31 | 43/62 | 3.05 bp | 36 bp | 26/31 | 17/31 |
+| `--refine-peaks` | 27/31 | 58/62 | 0.26 bp | 6 bp | 29/31 | 24/31 |
+
+The median reference peak spanned 296 bp. By default, 36 of 62 boundaries matched exactly and 52 were within 5 bp. Of the 16 intervals with different boundaries, 11 kept the same summit. The other five summits moved 33, 103, 123, 155 and 475 bp. In the largest case the edges moved at most 7 bp. Both remaining summit differences after refinement (40 and 103 bp) occurred in intervals with exact boundaries.
+
+ToLC centers a 1,152 bp sequence window on each narrow-peak summit. A boundary shift alone leaves that window unchanged. A summit shift can change the input sequence. Per-peak counts also depend on which fragments passed the filters. The paired library had too few peaks to enter embedding. In the larger single-end sample, 993 of the 1,000 highest-ranked summit coordinates were shared when ranking by narrowPeak column 8 and breaking ties by row order. Neither comparison measures downstream prediction accuracy.
+
+## Alignment against known origins
+
+The [simulation](tests/check_pair_origins.py) scores each aligner against the original genomic positions. We sampled uniform positions on GRCm39 and rejected incomplete fragments and those containing ambiguous bases. Fragment lengths ranged from 180 to 350 bp. We randomized mate order, introduced independent substitutions at 0.5% per base and assigned Phred 23 qualities. Both tools used `--very-sensitive --no-mixed --no-discordant --reorder -X 500`. We required proper pairs with MAPQ at least 30 on both mates, before duplicate removal. Both mates had to match their source contig, start and strand.
+
+In repeats, one mate can have too many exact matches for nvichip to check them all. On a perfect tie the search now starts from the other mate and checks additional perfect placements for competing pairs. If both lists are incomplete, a perfect pair receives MAPQ 1.
+
+After development we tested [six fresh sets of 100,000 pairs](docs/pair-origins.csv), three for each read length. Each aligner saw the same reads in the same order. The prior build used the search from `b0f8df6`.
+
+| Test | Aligner | Correct pairs retained | Incorrect pairs retained | Rejected or unmapped |
+|---|---|---:|---:|---:|
+| 2×150 bp | nvichip, prior | 253,305 | 8 | 46,687 |
+| | nvichip, current | 253,322 | 4 | 46,674 |
+| | Bowtie2 2.5.5 | 252,534 | 0 | 47,466 |
+| 2×50 bp | nvichip, prior | 258,977 | 339 | 40,684 |
+| | nvichip, current | 259,005 | 213 | 40,782 |
+| | Bowtie2 2.5.5 | 257,315 | 214 | 42,471 |
+
+Across 600,000 pairs the update reduced incorrect placements from 347 to 217 and retained 45 more correct pairs. Compared with Bowtie2, nvichip retained 2,478 more correct pairs and three more incorrect ones. The difference in errors is too small to establish a precision advantage for either aligner. This test uses one MAPQ cutoff and includes no indels, sample-specific variants or ChIP enrichment. It cannot establish which method gives better biological peaks.
+
+To repeat this check, install `pysam` and supply a FASTA with its `.fai` and matching Bowtie2 index. Add `--prior-binary /path/to/older/nvichip` to include another nvichip build.
+
+```bash
+for seed in 20261220 20261221 20261222; do
+  python3 tests/check_pair_origins.py --fasta genome.fa -x index/genome --seed "$seed" --read-length 150
+  python3 tests/check_pair_origins.py --fasta genome.fa -x index/genome --seed "$((seed + 3))" --read-length 50
+done
+```
+
+## Paired alignment on real reads
+
+On the first 200,000 trimmed pairs from SRR6267315, nvichip and Bowtie2 2.5.5 agreed on 99.40% of filter decisions. Only nvichip accepted 888 pairs and only Bowtie2 accepted 318. Of the 148,437 pairs both accepted, 148,435 matched in position and strand and 148,334 also matched in CIGAR. We used the settings and MAPQ cutoff above with `-u 200000` and [compared primary records](tests/compare_pairs.py) by read name and input order.
+
+### Earlier paired comparisons
+
+We ran Bowtie2 2.5.5 and builds `7fbed24` and `7cd8114` on a different set of 200,000 GRCm39 read pairs with the same filter.
 
 | Pair count | Earlier build | Reviewed build |
 |---|---:|---:|
@@ -128,8 +157,6 @@ The two tools agreed on the filter decision for 99.52% of the 200,000 pairs, up 
 ### Paired fragments after filtering
 
 On a separate subset of 1,430,832 pairs from SRR6267315, we used `--sensitive` and compared filtered fragments because the subset yielded only one peak. Fragment Jaccard rose from 99.08% to 99.16%. The reviewed build and the Bowtie2 workflow shared 810,239 of 817,108 distinct fragments. The [fragment comparison](tests/compare_fragments.py) uses contig, start, footprint and first-read strand. It ignores read names and duplicate multiplicity.
-
-Selective refinement rechecked 168 pairs on this subset. The single peak's end moved 30 bp to match the reference exactly. The number of shared fragments rose to 810,241, leaving fragment Jaccard at 99.16% after rounding.
 
 ### Earlier measurements
 
@@ -167,7 +194,7 @@ We also compared `macs3 callpeak` against MACS3 3.0.4 on 60 synthetic BED and BE
 
 ## Run the checks
 
-The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. The GPU refinement tests also run on a minimal build. The Bowtie2 refinement cases require HTSlib and `bowtie2` on `PATH`. Run them in the repository with Python 3.
+The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. Refinement tests need HTSlib and `bowtie2` on `PATH`. Run them in the repository with Python 3.
 
 ```bash
 make test-host
@@ -175,7 +202,7 @@ make -j4 test
 python3 tests/align_regression.py
 ```
 
-To compare your own libraries, match the reference index, contigs, duplicate policy, effective genome size, mask and cutoffs. Replace the example paths and genome size. Run each timing in a fresh directory without `--profile` or alignment exports. For the QC comparison, omit `--peaks-only` and repeat the paired command with `--refine-peaks=gpu` and `--refine-peaks`. The [peak comparison](tests/compare_peaks.py) reads plain or gzipped narrowPeak, broadPeak and BED files.
+To compare your own libraries, match the reference index, contigs, duplicate policy, effective genome size, mask and cutoffs. Replace the example paths and genome size. Run each timing in a fresh directory without `--profile` or alignment exports. For the QC comparison, omit `--peaks-only` and repeat the paired command with `--refine-peaks`. The [peak comparison](tests/compare_peaks.py) reads plain or gzipped narrowPeak, broadPeak and BED files.
 
 ```bash
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -U reads.fq.gz \
