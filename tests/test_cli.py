@@ -51,6 +51,12 @@ def check(binary, work):
 
     run("run", "-xidx", "-Uone", "--emit-cgf", "./one", expect="overwrite an input FASTQ")
     run("run", "-xidx", "-Uone", "-Sout", "--emit-cgf", "./out", expect="different output paths")
+    (work / "contigs.txt").write_text("chr1\n")
+    run("run", "-xidx", "-Uone", "--calling-contigs", "contigs.txt", "-Scontigs.txt",
+        expect="overwrite a calling contig list")
+    (work / "future.sam").symlink_to("not_created_yet")
+    run("run", "-xidx", "-Uone", "-Sfuture.sam", "--emit-cgf", "not_created_yet",
+        expect="different output paths")
     run("run", "-xidx", "-Uone", "-Speaks.narrowPeak", "--peaks-only", expect="pipeline output")
     # Check implicit reports as well as explicit exports, before any I/O can
     # replace the input. Multiple names can refer to the same existing file.

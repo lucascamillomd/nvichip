@@ -8,6 +8,7 @@ struct CliArgs {
     std::string subcmd;
     std::string index_prefix;
     std::string manifest_path;
+    std::vector<std::string> contig_files;
     std::vector<std::string> se_files, r1_files, r2_files;
     std::vector<std::string> ctrl_se, ctrl_r1, ctrl_r2;
     std::vector<std::string> treat_files, control_files;

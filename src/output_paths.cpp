@@ -35,7 +35,12 @@ std::string file_key(const fs::path& path) {
         return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
     if (errno != ENOENT && errno != ENOTDIR)
         throw std::system_error(errno, std::generic_category(), path.string());
-    return fs::weakly_canonical(fs::absolute(path)).string();
+    // weakly_canonical stops at a dangling symlink. A writer would instead
+    // create the target, which might also be the name of another new output.
+    fs::path target = fs::absolute(path);
+    while (fs::is_symlink(target))
+        target = target.parent_path() / fs::read_symlink(target);
+    return fs::weakly_canonical(target).string();
 }
 
 } // namespace
@@ -57,6 +62,7 @@ void check_output_paths(std::span<const CliArgs> libraries) {
     const auto& base = libraries.front();
     input(base.manifest_path, "the batch manifest");
     input(base.peak.mask_bed_path, "the mask");
+    for (const auto& path : base.contig_files) input(path, "a calling contig list");
     if (!base.index_prefix.empty()) {
         for (const char* suffix : {".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2"})
             input(base.index_prefix + suffix, "the Bowtie2 index");

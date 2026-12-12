@@ -411,11 +411,13 @@ CliArgs parse_cli(int argc, char** argv) {
             if (val.find(',') == std::string::npos && fs::is_regular_file(val)) {
                 std::ifstream cf(val);
                 if (!cf) throw std::runtime_error("Cannot read calling contigs: " + val);
+                a.contig_files.push_back(val);
                 std::string line;
                 while (std::getline(cf, line)) {
                     if (!line.empty() && line.back() == '\r') line.pop_back();
                     if (!line.empty()) a.filter.calling_contigs.push_back(line);
                 }
+                if (cf.bad()) throw std::runtime_error("Cannot read calling contigs: " + val);
             } else {
                 a.filter.calling_contigs = split_csv(val);
             }
