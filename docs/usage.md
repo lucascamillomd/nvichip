@@ -1,0 +1,128 @@
+# Command guide
+
+The [quick start](../README.md) covers installation and FASTQ input. Run `nvichip --help` for the full option list.
+
+## Build options
+
+You need a CUDA Toolkit with CUB, a C++20 compiler with OpenMP, Make, zlib and OpenSSL development headers. We tested Ubuntu 22.04 on WSL 2 with GCC 11.4 and CUDA 13.3.
+
+| Goal | Command |
+|---|---|
+| Build without installing | `make -j4` then `./build/nvichip --version` |
+| Choose an installation directory | `make -j4 install PREFIX=/path/to/prefix` |
+| Set the CUDA Toolkit path | `make -j4 CUDA_HOME=/usr/local/cuda` |
+| Target a GPU with compute capability 8.9 | `make -j4 CUDA_ARCH=89` |
+| Disable both optional libraries | `make -j4 BUILD_DIR=build/minimal HTS_PREFIX= LIBDEFLATE_PREFIX=` |
+
+The default build targets GPUs visible to `nvcc`. Set `CUDA_ARCH` when building on a host without the target GPU. Use a new `BUILD_DIR` when changing compiler options or dependencies.
+
+The build uses `pkg-config` to find HTSlib and libdeflate. HTSlib enables SAM and BAM input and BAM output. SAM output always works. Libdeflate speeds up decoding of multi-member gzip streams. To use libraries outside the system paths, set `HTS_PREFIX` or `LIBDEFLATE_PREFIX` in `config.local.mk` or on the make command line. Each prefix should contain `include` and `lib` directories.
+
+## Choose a command
+
+| Command | Input and output | Meaning of `-p` and `-q` |
+|---|---|---|
+| `run` | FASTQ to filtered fragments and peaks in one process | Host threads and false discovery rate cutoff |
+| `batch` | A tab-separated manifest of libraries on one genome | Same as `run` |
+| `bowtie2` | FASTQ to unfiltered SAM on stdout, or a file with `-S` or `--emit-bam` | Host threads and FASTQ input |
+| `align` | FASTQ to alignment metrics and optional fragment or alignment files | Same as `bowtie2` |
+| `macs3 callpeak` or `callpeak` | Tags or alignments to named peaks, summits for narrow peaks, counts and metrics | Unadjusted p-value or false discovery rate cutoff |
+| `callpeaks` | Filtered fragments to peaks with the same defaults as `run` | Same cutoffs as `callpeak` |
+| `spp` | Single-end fragments to strand correlation and fragment length estimates | Use `-t` for input |
+
+For `run` and `batch`, use `--pvalue` for an unadjusted p-value. The default q-value cutoff is 0.01. The default `--seed` is 42.
+
+## Align reads
+
+```bash
+nvichip bowtie2 --sensitive -p 8 -x genome -U chip.fastq.gz -S chip.sam
+nvichip bowtie2 --very-sensitive -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz \
+  --fr --no-mixed --no-discordant --no-unal -I 0 -X 500 -S paired.sam
+```
+
+The `bowtie2` subcommand is optional when the command starts with alignment options. Use regular 32-bit Bowtie2 indexes. Keep the `.1.bt2`, `.2.bt2` and `.4.bt2` files together. Positions must fit signed 32-bit integers.
+
+- Supply adapter-trimmed four-line FASTQ, plain or gzipped. Use comma-separated lane lists in matching order. One stream can use `-` for stdin. Reads can have up to 512 bases after trimming.
+- Use `--phred64` for Phred+64 input. The default is Phred+33. `--ignore-quals` uses the maximum mismatch penalty but preserves base qualities for duplicate selection.
+- `-s` skips reads or pairs across lanes. `-u` limits how many to read after skipping. `-5` and `-3` trim the ends of each mate.
+- `--very-fast`, `--fast`, `--sensitive` and `--very-sensitive` select search effort. Append `-local` for local alignment. The default is sensitive end-to-end alignment.
+- `-N`, `-L` and `-i` set seed mismatches, length and spacing. `--score-min`, `--n-ceil`, `--mp`, `--np`, `--ma`, `--rdg`, `--rfg` and `--gbar` control scoring. `--nofw` and `--norc` restrict the strand of the read or first mate.
+- Use `--dovetail`, `--no-overlap` and `--no-contain` to change pair geometry. nvichip reports one placement and supports concordant forward/reverse pairs only.
+- `--xeq` distinguishes matches and substitutions in CIGAR. Use `--rg-id` with repeated `--rg` fields for a read group. `--no-hd` and `--no-sq` suppress SAM headers or sequence lines. BAM requires a reference dictionary.
+
+### Mapping differences
+
+The GPU searches at most 16 seeds per strand. With `-N 1`, a missing exact seed can use the rarest interval found with one substitution. The paired search prioritizes whole-read matches. For dense end-to-end paired search, `--very-sensitive` uses up to 64 candidates per mate, including up to 20 further seed extensions.
+
+The [paired search in Bowtie2](https://github.com/BenLangmead/bowtie2/blob/v2.5.5/aligner_sw_driver.cpp#L2428-L2454) informed the threshold for competing alignments. Search order, tie breaking, gap placement and mapping quality can differ. Under default scoring, an identical substitution in both overlapping mates can increase mapping quality if both mates score poorly at the competing placement. This leaves the alignment scores and mismatch tags intact. Check the [agreement results](../BENCHMARKS.md) before choosing a mapping quality threshold.
+
+## Filter and call peaks
+
+For FASTQ runs, the default minimum mapping quality is 30 on both mates. `--calling-contigs` accepts a comma-separated list or one contig per line. `--mask` removes whole peaks that overlap intervals in a BED file. Set `-g` to the effective genome size used by the reference workflow. If omitted for FASTQ, nvichip counts unambiguous bases on the selected contigs.
+
+| Assay | Maximum span | Dovetail pairs | Duplicates |
+|---|---:|---|---|
+| `chip-seq` or `mint-chip` | 500 bp | Exclude | Remove |
+| `cut-and-run` | 1,000 bp | Allow | Remove |
+| `cut-and-tag` | 1,000 bp | Allow | Retain and mark |
+
+Duplicate selection groups single reads by strand and 5' coordinate and pairs by both 5' coordinates, regardless of mate order. The highest sum of Phred scores of at least 15 wins. Input order breaks ties. `--usable-cap` samples the filtered library.
+
+- Narrow peaks use the paired fragment length or an estimated single-end extension. For dovetail pairs, the pileup uses the distance between aligned 5' ends. Overlap counts use the outer alignment span.
+- `--broad` selects broad peaks. The marks H3K27me3, H3K36me3, H3K4me1, H3K79me2, H3K79me3, H3K9me1, H3K9me2, H3K9me3, H4K16ac and H4K20me1 select this mode automatically. The `run` defaults are a 2,000 bp window, genome-wide background and a second cutoff of 0.10. Use `--broad-bg local` for local background.
+- Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. See [length selection](../BENCHMARKS.md#single-end-fragment-length). Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
+
+### Existing alignments and fragments
+
+```bash
+nvichip macs3 callpeak -t chip.bam -c input.bam -f BAMPE --keep-dup all \
+  -g mm -q 0.01 -n sample --outdir peaks
+nvichip callpeak -t lane1.bam lane2.bam -f BAM --nomodel --extsize 180 \
+  --broad --broad-cutoff 0.10 -g mm -n domain --outdir domains
+```
+
+Select `-f BAMPE` for paired fragments. It uses one proper first-mate record per pair and absolute template length. `-f BAM` and `-f SAM` use single tags. The reader skips unmapped, secondary, supplementary and QC-failed records. Apply your mapping quality filter before supplying alignments. Pool files after `-t` or `-c` with matching reference dictionaries.
+
+`callpeak` defaults to one copy per position, local background and native paired spans for broad peaks. Use `--keep-dup all` after duplicate removal or `--keep-dup auto` for a limit based on treatment depth. The model for single-end data uses strand correlation. Use `--nomodel --extsize N` for a fixed length. The command writes `NAME_peaks.narrowPeak` or `NAME_peaks.broadPeak`. Some MACS3 formats, model fitting options and auxiliary reports are unavailable.
+
+BED input uses zero-based, half-open intervals. Column six gives the strand and defaults to forward when omitted. MACS3-style BEDPE uses **three columns per fragment**, chromosome, start and end. Convert BEDTools mate records first. Specify `-g` for BED inputs. The fallback is the human genome preset `hs`. Other presets are `mm`, `ce` and `dm`.
+
+```bash
+nvichip align -x genome -U chip.fastq.gz --emit-cgf chip.cgf -o filtered
+nvichip callpeaks -t chip.cgf -g mm -o recalled
+nvichip spp -t chip.cgf
+nvichip callpeaks -t calling.npz --paired -g mm -o paired
+```
+
+CGF stores the read layout. For paired Tree of Life NPZ input, pass `--paired`. The [preset helper](../scripts/tolc_preset.py) reads local reference metadata and prints a command. Use `--tolc-fragment-length` with a recorded single-end fragment length file to reproduce a library's setting.
+
+## Batch runs
+
+Use `batch` to load the index once for multiple libraries. Save this example as a tab-separated `manifest.tsv`. Use `-` for a missing field.
+
+```text
+sample_id	assay	mark	layout	r1	r2	ctrl_r1	ctrl_r2
+ac	chip-seq	H3K27ac	pe	chip_R1.fastq.gz	chip_R2.fastq.gz	-	-
+me	chip-seq	H3K27me3	se	chip.fastq.gz	-	input.fastq.gz	-
+```
+
+```bash
+nvichip batch -x genome --manifest manifest.tsv --peaks-only -o results
+```
+
+The default output directories are `results/ac` and `results/me`. An optional ninth field overrides the output directory per library.
+
+## Output files
+
+Use a fresh directory for each run. `--peaks-only` writes the retained peak file and any explicit exports. In `run` and `align`, select one of `-S FILE` or `--emit-bam FILE` for the unfiltered treatment alignments. Both accept `-` for stdout. `--emit-cgf FILE` saves the filtered treatment fragments. Alignment exports add CPU traceback work.
+
+By default, `run`, `batch` and `callpeaks` write per-library files.
+
+| File | Contents |
+|---|---|
+| `peaks.narrowPeak` or `peaks.broadPeak` | Retained peaks in 10 or 9 columns |
+| `masked_peaks.*Peak` | Removed peaks when a mask excludes calls |
+| `per_peak_counts.tsv` | Total fragments and marked duplicates per retained peak |
+| `metrics.json` | Alignment, filtering, strand correlation, peak statistics, fraction of reads in peaks and timings |
+
+Counts use one-based retained row numbers. Peak IDs preserve the order before masking. The fraction of reads in peaks counts each fragment once. `--profile` adds synchronized GPU timings and increases wall time.
