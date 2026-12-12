@@ -26,7 +26,7 @@ void call_peaks_gpu(
     PeakCallStats& stats,
     const DeviceLibrary* device_treat = nullptr,
     const DeviceLibrary* device_ctrl = nullptr,
-    bool compute_span_median = true
+    bool compute_span_median = false // opt in for final paired-end QC
 );
 
 } // namespace nvichip

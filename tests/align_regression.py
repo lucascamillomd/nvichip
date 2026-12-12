@@ -59,6 +59,11 @@ def read_pairs(path):
         return pairs
 
 
+def lower_median_span(pairs):
+    spans = sorted(span for span, _ in pairs.values())
+    return spans[(len(spans) - 1) // 2]
+
+
 def read_sam(path):
     rows = {}
     for line in path.read_text().splitlines():
@@ -91,7 +96,9 @@ def test_refinement(binary, work, reference):
     for mate in (1, 2):
         rows = []
         for i, start in enumerate(starts):
-            seq = reference[start:start+50] if mate == 1 else rc(reference[start+130:start+180])
+            # A distinct span makes the final median observable if only the distant pair survives.
+            end = start + (260 if start == 13000 else 180)
+            seq = reference[start:start+50] if mate == 1 else rc(reference[end-50:end])
             if i == len(starts) - 2:
                 seq = "".join(rc(c) if k in (8, 14, 20) else c for k, c in enumerate(seq))
             rows.append((f"pair{i}/{mate} {mate}:N:0:ACGT", "C" + seq))
@@ -108,7 +115,9 @@ def test_refinement(binary, work, reference):
     assert metrics["filter"]["duplicates"] == 1
     assert metrics["peaks"]["called"] == 1
     pairs = read_pairs(work / "refined.cgf")
-    assert set(pairs) == set(starts[1:]) and all(length == 180 for length, mq in pairs.values())
+    assert set(pairs) == set(starts[1:])
+    assert all(span == (260 if start == 13000 else 180) for start, (span, _) in pairs.items())
+    assert metrics["peaks"]["median_span_bp"] == lower_median_span(pairs)
     subprocess.run(args + ["--refine-peaks", "--peaks-only", "-o", "resident-refined"],
                    cwd=work, check=True)
     subprocess.run(args + ["--refine-peaks", "--batch-size", "64", "-o", "refined-qc"], cwd=work, check=True)
@@ -122,6 +131,7 @@ def test_refinement(binary, work, reference):
     control = json.loads((work / "refined-control/metrics.json").read_text())
     assert control["alignment"]["rechecked_pairs"] == control["alignment"]["rechecked_control_pairs"] == nearby
     assert control["peaks"]["control_fragments"] == 61
+    assert control["peaks"]["median_span_bp"] == lower_median_span(pairs)
 
     missing = subprocess.run(args + ["--refine-peaks", "-o", "missing-aligner"], cwd=work,
                              env={**os.environ, "PATH": str(work)}, capture_output=True)
@@ -152,6 +162,7 @@ def test_refinement(binary, work, reference):
     assert rejected["alignment"]["mapped_fragments"] == 1
     assert rejected["alignment"]["unmapped"] == nearby
     assert set(read_pairs(work / "rejected.cgf")) == {13000}
+    assert rejected["peaks"]["median_span_bp"] == 260
     assert not (work / "rejected/peaks.narrowPeak").read_bytes()
 
 
@@ -580,7 +591,7 @@ def test_align(binary, docker_image, work):
     assert single["mark_class"] == "broad" and paired["mark_class"] == "narrow"
     assert paired["alignment"]["mate_rescued"] == 2
     assert "median_span_bp" not in single["peaks"]
-    assert paired["peaks"]["median_span_bp"] == min(span for span, mq in rescued.values())
+    assert paired["peaks"]["median_span_bp"] == lower_median_span(rescued)
     assert (work / "single/peaks.broadPeak").read_bytes() == (work / "batch/single/peaks.broadPeak").read_bytes()
     direct = json.loads((work / "single/metrics.json").read_text())
     for key in ("alignment", "filter", "peaks"):

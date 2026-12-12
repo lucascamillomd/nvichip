@@ -36,6 +36,7 @@ void test_template_lengths_and_flat_summit() {
     PeakCallStats stats;
     std::vector<Peak> peaks;
     call_peaks_gpu(reads, nullptr, {{"chr", 100000}}, true, cfg, peaks, stats);
+    require(stats.median_span_bp == 0, "peak calling without QC skips the span median");
     require(stats.d_used == 120 && std::abs(stats.lambda_bg - 0.096) < 1e-9,
             "BAMPE uses absolute template lengths, including the extra field");
     require(peaks.size() == 1 && peaks[0].start == 100 && peaks[0].end == 340,
@@ -161,7 +162,7 @@ void test_paired_span_median() {
         }
         std::sort(spans.begin(), spans.end());
         const auto expected = spans[(spans.size() - 1) / 2];
-        call_peaks_gpu(reads, &control, contigs, true, cfg, peaks, stats);
+        call_peaks_gpu(reads, &control, contigs, true, cfg, peaks, stats, nullptr, nullptr, true);
         require(stats.median_span_bp == expected, "host PE median disagrees with sorted spans");
 
         DeviceLibrary device;
@@ -169,7 +170,7 @@ void test_paired_span_median() {
         reads.resize(reads.size() + 32, tag(0, 11)); // unselected tail of the allocation
         device.rows.allocate(reads.size());
         device.rows.upload(reads.data(), reads.size());
-        call_peaks_gpu({}, &control, contigs, true, cfg, peaks, stats, &device);
+        call_peaks_gpu({}, &control, contigs, true, cfg, peaks, stats, &device, nullptr, true);
         require(stats.median_span_bp == expected, "resident PE median disagrees with sorted spans");
     };
     check({157});
@@ -191,7 +192,7 @@ void test_paired_span_median() {
     check(library);
     cfg.mark_class = MarkClass::Broad;
     check({180, 161, 210});
-    call_peaks_gpu({}, nullptr, contigs, true, cfg, peaks, stats);
+    call_peaks_gpu({}, nullptr, contigs, true, cfg, peaks, stats, nullptr, nullptr, true);
     require(stats.median_span_bp == 0, "empty treatment must reset the median");
 }
 
