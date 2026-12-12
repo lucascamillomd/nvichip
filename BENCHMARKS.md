@@ -240,6 +240,14 @@ This check removes alignment and filtering differences. Both callers used the sa
 
 We also compared `macs3 callpeak` against MACS3 3.0.4 on 60 synthetic BED and BEDPE cases. They produced identical peak rows on 53 valid cases. Both rejected the other seven for invalid background windows. The cases covered duplicate limits, treatment and control scaling, narrow and broad calls, shifts, gaps and cutoffs.
 
+## Reproduce the README figures
+
+Run `python3 scripts/plot_benchmarks.py` with Matplotlib installed. It writes SVGs to `docs/` and PDF and PNG copies to `build/figures/`. The plots use the current nvichip and reference results only.
+
+- The timing and coverage panels use the [QC timings](docs/qc-runs.csv), [mouse comparisons](docs/mouse-comparison.csv) and [fly comparisons](docs/replicate-checks.csv).
+- The [31 paired-end mouse peaks](docs/mouse-peak-positions.csv) each have one overlapping reference interval. Coordinates are zero-based with exclusive ends. Summit positions equal the start plus the narrowPeak offset. We sort by MACS3 width, preserving file order for ties, and subtract the MACS3 midpoint from both calls.
+- The alignment panels pair the two aligners by [simulation seed](docs/pair-origins.csv). Each observation covers 100,000 input pairs before filtering.
+
 ## Run the checks
 
 The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. Refinement tests need HTSlib and `bowtie2` on `PATH`. Run them in the repository with Python 3.
