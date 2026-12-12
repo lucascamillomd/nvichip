@@ -4,8 +4,6 @@
 
 namespace nvichip {
 
-enum class PeakRefinement { Off, Selective, All, Gpu };
-
 struct CliArgs {
     std::string subcmd;
     std::string index_prefix;
@@ -17,7 +15,7 @@ struct CliArgs {
     std::string format = "AUTO";
     bool macs = false;
     bool peaks_only = false;
-    PeakRefinement refinement = PeakRefinement::Off;
+    bool refine_peaks = false;
     bool quiet = false;
     bool automatic_duplicates = false;
     uint32_t keep_dup = 0;

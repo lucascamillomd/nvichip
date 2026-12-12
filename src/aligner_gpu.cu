@@ -105,11 +105,6 @@ struct DeviceAlignParams {
     char score_function;
     double score_intercept, score_slope;
     uint32_t first_read;        // library offset for batch-independent sampling
-    const uint32_t* ordinals;   // original pair numbers during sparse replay
-
-    __device__ uint32_t read_id(uint32_t i) const {
-        return first_read + (ordinals ? ordinals[i] : i);
-    }
 };
 
 __device__ __forceinline__ int seed_interval(int length, const DeviceAlignParams& params) {
@@ -847,7 +842,7 @@ __global__ void stage1_exact_kernel(
             return;
         }
         // Multi-hit exact match: pick deterministic pseudo-random row
-        uint32_t pick = (params.read_id(r) * 2654435761u) % tot;
+        uint32_t pick = ((params.first_read + r) * 2654435761u) % tot;
         uint8_t hit_rc = (pick < cnt_f) ? 0u : 1u;
         uint32_t row = (hit_rc == 0u) ? (lo_f + pick) : (lo_r + (pick - cnt_f));
         uint32_t joff = hit_rc ? direct_r : direct_f;
@@ -1005,9 +1000,7 @@ __global__ void pe_finalize_stage1_kernel(
                             e2.tid, e2.start, e2.start + l2, e2.rc, params, f_start, f_span)) {
         exact1[p].seed_order = exact2[p].seed_order = true;
     }
-    // During refinement even a unique exact pair must compete against
-    // near matches before it can pass the MAPQ threshold.
-    if (can_finalize && !params.ordinals) {
+    if (can_finalize) {
         AlignedFragment f{};
         f.tid = e1.tid;
         f.start = f_start;
@@ -1166,7 +1159,7 @@ __global__ void enumerate_candidates_kernel(
 ) {
     const uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= n_active) return;
-    const uint32_t a = order[slot], r = active_ids[a], read_id = params.read_id(r);
+    const uint32_t a = order[slot], r = active_ids[a], read_id = params.first_read + r;
     const uint32_t base = a * MAX_CANDS_HARD;
     auto* cands_out = candidates + base;
     const auto& er = exact[r];
@@ -1518,9 +1511,7 @@ __global__ void pe_queue_rescue_kernel(
                                     m2[j].tid, m2[j].start, m2[j].start + m2[j].span, m2[j].rc,
                                     params, fs, fsp)) {
                 sampled |= m1[i].sampled || m2[j].sampled;
-                // Revisit unmatched anchors during refinement, even when
-                // both mates already have a pair of direct placements.
-                if (++direct_pairs == 2 && !sampled && !params.ordinals) {
+                if (++direct_pairs == 2 && !sampled) {
                     task_offsets[a] = task_counts[a] = 0;
                     return;
                 }
@@ -1536,7 +1527,8 @@ __global__ void pe_queue_rescue_kernel(
     const bool have_direct = (direct_pairs > 0);
     const int32_t min_anc_score = (have_direct && best_direct_score == 0 && params.mode == 0)
         ? (best_direct_score - 24) : SCORE_NEG_INF;
-    const int32_t eff_cap = have_direct ? min(cap, 4) : cap;
+    const int32_t direct_limit = have_direct ? min(cap, 4) : cap;
+    const bool revisit_perfect = sampled && params.mode == 0 && best_direct_score == 0;
 
     // Queue an anchor of one mate unless a placement of the other pairs with
     // it. A sampled partner leaves the rest of its repeat in the window unseen.
@@ -1554,14 +1546,30 @@ __global__ void pe_queue_rescue_kernel(
         local_t[slot] = RescueTask{a, anc.tid, anc.start, anc.start + anc.span, anc.score, mate, anc.rc};
         return true;
     };
+    // On perfect ties, search from the mate whose exact placements fit
+    // the budget. Otherwise a sampled repeat can crowd out the second
+    // anchor on its partner and hide an equally good concordant pair.
+    auto prefer_first = [&](const ScoredCand& left, const ScoredCand& right) {
+        if (left.score != right.score) return left.score > right.score;
+        if (params.mode == 0 && left.score == 0 && left.sampled != right.sampled)
+            return !left.sampled;
+        return true;
+    };
     int32_t i1 = 0, i2 = 0;
-    while (nt < eff_cap && (i1 < k1 || i2 < k2)) {
-        const bool pick1 = i1 < k1 && (i2 >= k2 || m1[i1].score >= m2[i2].score);
+    while (nt < cap && (i1 < k1 || i2 < k2)) {
+        const bool pick1 = i1 < k1 && (i2 >= k2 || prefer_first(m1[i1], m2[i2]));
+        // A direct pair with a sampled repeat can still have an exact
+        // competitor. Spend the remaining budget on the other mate's
+        // known perfect placements, without expanding the inexact search.
+        if (nt >= direct_limit) {
+            const auto& next = pick1 ? m1[i1] : m2[i2];
+            if (!revisit_perfect || next.score != 0 || next.sampled) break;
+        }
         nt += pick1 ? queue(m1[i1++], 0u, nt) : queue(m2[i2++], 1u, nt);
     }
     // A repeat on one mate can fill the budget before the best placement of
     // its partner anchors a search. That anchor replaces the weakest one.
-    if (nt == eff_cap && nt > 0) {
+    if (nt >= direct_limit && nt > 0) {
         if (i1 == 0 && k1 > 0) queue(m1[0], 0u, nt - 1);
         if (i2 == 0 && k2 > 0) queue(m2[0], 1u, nt - 1);
     }
@@ -1908,7 +1916,7 @@ __global__ void pe_select_final_kernel(
             }
             if (psc < best.pair_score) return;
             ++ties;
-            if ((params.read_id(p) * 2654435761u + ties * 29u) % ties != 0u) return;
+            if (((params.first_read + p) * 2654435761u + ties * 29u) % ties != 0u) return;
         }
         if (trace) trace[p] = PairTrace{int16_t(e1-s1), int16_t(e2-s2), sc1, sc2};
         best_weak = weak;
@@ -1977,6 +1985,11 @@ __global__ void pe_select_final_kernel(
         }
     }
     uint8_t pair_mq = bt2_compute_mapq(primary, has_second, second_sc, min_p_sc, max_p_sc);
+    // If both perfect-hit lists were sampled, neither mate can establish
+    // uniqueness. Keep the alignment but report the confidence of a tie.
+    if (params.mode == 0 && best.pair_score == 0 && k1 && k2 &&
+        m1[0].score == 0 && m2[0].score == 0 && m1[0].sampled && m2[0].sampled)
+        pair_mq = 1;
 
     AlignedFragment f{};
     f.tid = best.tid;
@@ -2157,8 +2170,7 @@ void align_paired_end_gpu(
 
 static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, const AlignConfig& cfg,
                                  std::vector<AlignedFragment>& out_fragments, AlignStats& stats,
-                                 std::vector<uint32_t>* duplicate_scores, FragmentStore* device,
-                                 std::span<const uint32_t> selected = {}) {
+                                 std::vector<uint32_t>* duplicate_scores, FragmentStore* device) {
     stats = AlignStats{};
     AlignmentTimer timer{stats.align_time_s};
     StageTimer profile{cfg.profile};
@@ -2169,7 +2181,6 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     DeviceBuffer<PairTrace> d_trace(cfg.emit_sam ? B : 0);
     std::vector<PairTrace> trace(cfg.emit_sam ? B : 0);
     DeviceReads mate1(B), mate2(B);
-    DeviceBuffer<uint32_t> ordinals(selected.empty() ? 0 : B);
     DeviceBuffer<ExactResult> d_ex1(B), d_ex2(B);
     DeviceBuffer<AlignedFragment> d_frags(B);
     DeviceBuffer<uint32_t> d_active_ids(B), d_active_cnt(1), d_order(B), d_stats(8);
@@ -2192,11 +2203,6 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     while (const auto* batch = input.next(stats.io_time_s)) {
         const uint32_t cur_n = batch->first.count;
         dparams.first_read = static_cast<uint32_t>(stats.total_input) + cfg.tie_seed;
-        if (!selected.empty()) {
-            ordinals.upload(selected.data() + stats.total_input, cur_n);
-            dparams.ordinals = ordinals.get();
-            dparams.first_read = cfg.tie_seed;
-        }
         const auto& r1 = batch->first;
         const auto& r2 = batch->second;
         profile.start();
@@ -2292,10 +2298,7 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
             sam.write(r1, h_frags, &r2, trace.data());
         }
         if (device) device->append(d_frags, cur_n, r1.quality_sums.data(), r2.quality_sums.data());
-        if (!selected.empty()) {
-            for (uint32_t i = 0; i < cur_n; ++i)
-                out_fragments.at(selected[stats.total_input + i]) = h_frags[i];
-        } else if (!device && !cfg.sam_only) for (uint32_t i = 0; i < cur_n; ++i) {
+        if (!device && !cfg.sam_only) for (uint32_t i = 0; i < cur_n; ++i) {
             if (h_frags[i].tid >= 0) {
                 if (duplicate_scores) duplicate_scores->push_back(uint32_t(r1.quality_sums[i]) + r2.quality_sums[i]);
                 out_fragments.push_back(h_frags[i]);
@@ -2312,22 +2315,6 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     stats.mate_rescued      = h_stats[4];
     sam.close();
     stats.mapped_fragments  = stats.total_input - stats.unmapped;
-}
-
-void realign_pairs_gpu(const Bt2Index& index, const std::vector<std::string>& r1_paths,
-                       const std::vector<std::string>& r2_paths, const AlignConfig& cfg,
-                       std::span<const uint32_t> selected, std::vector<AlignedFragment>& rows,
-                       AlignStats& stats) {
-    if (selected.empty()) return;
-    AlignConfig replay = cfg;
-    replay.batch_size = std::min<size_t>({size_t(cfg.batch_size), selected.size(), 65536});
-    FastqPipeline input(replay, r1_paths, r2_paths, selected);
-    AlignStats pass;
-    align_paired_batches(index, input, replay, rows, pass, nullptr, nullptr, selected);
-    if (size_t(pass.total_input) != selected.size()) throw std::runtime_error("Incomplete GPU replay");
-    // Only first-pass mapped pairs were selected.
-    stats.mapped_fragments -= pass.unmapped;
-    stats.unmapped += pass.unmapped;
 }
 
 void align_fastq_gpu(const Bt2Index& index, FastqPipeline& input, const AlignConfig& cfg,

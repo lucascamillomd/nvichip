@@ -16,7 +16,7 @@ import struct
 import subprocess
 import tempfile
 
-from compare_pairs import compare_pairs
+from compare_pairs import compare_pairs, pairs as primary_pairs
 
 
 def rc(sequence):
@@ -81,61 +81,38 @@ def compare_qc(first, second):
                 assert b[section][key] == value, (second, section, key, value, b[section][key])
 
 
-def test_refinement(binary, work, reference, have_bowtie):
+def test_refinement(binary, work, reference):
     # The last pair lies outside the preliminary peak's background window.
     # Keep the original FASTQ comments, skip one pair and trim both reads.
-    starts = [500, *range(300, 360), 300, 13000]
+    # The duplicate at 301 has weak first-pass MAPQ. It must be rechecked
+    # along with the high-quality duplicate at 300, before filtering.
+    starts = [500, *range(300, 360), 300, 301, 13000]
+    nearby = len(starts) - 2
     for mate in (1, 2):
         rows = []
         for i, start in enumerate(starts):
             seq = reference[start:start+50] if mate == 1 else rc(reference[start+130:start+180])
+            if i == len(starts) - 2:
+                seq = "".join(rc(c) if k in (8, 14, 20) else c for k, c in enumerate(seq))
             rows.append((f"pair{i}/{mate} {mate}:N:0:ACGT", "C" + seq))
         fastq(work / f"refine{mate}.fq", rows)
     args = [binary, "run", "-xref", "-1refine1.fq", "-2refine2.fq", "-s1", "-5", "1",
             "--very-sensitive", "--batch-size", "17", "--nolambda", "-g", "30000",
             "--min-length", "30", "-p2"]
-    # Run with no external aligner available, including on a minimal build.
-    standalone = {**os.environ, "PATH": str(work)}
-    gpu = args + ["--refine-peaks=gpu", "--control-1", "refine1.fq", "--control-2", "refine2.fq"]
-    subprocess.run(gpu + ["--emit-cgf", "gpu.cgf", "-o", "gpu"], cwd=work, env=standalone, check=True)
-    metrics = json.loads((work / "gpu/metrics.json").read_text())
-    assert metrics["alignment"]["refinement_backend"] == "gpu"
-    assert metrics["alignment"]["rechecked_pairs"] == metrics["alignment"]["rechecked_control_pairs"] == 61
-    assert metrics["filter"]["duplicates"] == 1 and metrics["peaks"]["called"] == 1
-    assert set(read_pairs(work / "gpu.cgf")) == set(starts[1:])
-    subprocess.run(gpu + ["--batch-size", "64", "-o", "gpu-resident"],
-                   cwd=work, env=standalone, check=True)
-    compare_qc(work / "gpu", work / "gpu-resident")
-    assert (work / "gpu/peaks.narrowPeak").read_bytes() == (work / "gpu-resident/peaks.narrowPeak").read_bytes()
-
-    # Pair 0 has a unique exact placement and a competitor on b. At low
-    # quality, two substitutions cost only four points across both mates.
-    for mate in (1, 2):
-        with (work / f"near{mate}.fq").open("w") as stream:
-            for i in range(60):
-                start = 9000 + i
-                seq = reference[start:start+50] if mate == 1 else rc(reference[start+130:start+180])
-                stream.write(f"@near{i}/{mate}\n{seq}\n+\n{('!' if i == 0 else 'I') * 50}\n")
-    for mode, flags in [("initial", []), ("checked", ["--refine-peaks=gpu"])]:
-        subprocess.run([binary, "run", "-xref", "-1near1.fq", "-2near2.fq", "--very-sensitive",
-                        "--min-length", "30", "-g", "30000", "--nolambda", "--batch-size", "17",
-                        "--emit-cgf", mode + ".cgf", "-o", mode, *flags], cwd=work, env=standalone, check=True)
-    assert read_pairs(work / "initial.cgf")[9000] == (180, 42)
-    assert 9000 not in read_pairs(work / "checked.cgf")
-
-    if not have_bowtie:
-        return
     subprocess.run(args + ["--refine-peaks", "--emit-cgf", "refined.cgf", "-o", "refined"],
                    cwd=work, check=True)
     metrics = json.loads((work / "refined/metrics.json").read_text())
     assert metrics["alignment"]["refinement_backend"] == "bowtie2"
-    assert metrics["alignment"]["rechecked_pairs"] == 61
+    assert metrics["alignment"]["rechecked_pairs"] == nearby
+    assert metrics["filter"]["excluded_low_mapq"] == 1
     assert metrics["filter"]["duplicates"] == 1
     assert metrics["peaks"]["called"] == 1
     pairs = read_pairs(work / "refined.cgf")
     assert set(pairs) == set(starts[1:]) and all(length == 180 for length, mq in pairs.values())
-    subprocess.run(args + ["--refine-peaks=all", "--peaks-only", "-o", "resident-refined"],
+    subprocess.run(args + ["--refine-peaks", "--peaks-only", "-o", "resident-refined"],
                    cwd=work, check=True)
+    subprocess.run(args + ["--refine-peaks", "--batch-size", "64", "-o", "refined-qc"], cwd=work, check=True)
+    compare_qc(work / "refined", work / "refined-qc")
     data = (work / "refined/peaks.narrowPeak").read_bytes()
     assert data and (work / "resident-refined/peaks.narrowPeak").read_bytes() == data
     assert len(list((work / "resident-refined").iterdir())) == 1
@@ -143,7 +120,7 @@ def test_refinement(binary, work, reference, have_bowtie):
     subprocess.run(args + ["--refine-peaks", "--control-1", "refine1.fq", "--control-2", "refine2.fq",
                            "-o", "refined-control"], cwd=work, check=True)
     control = json.loads((work / "refined-control/metrics.json").read_text())
-    assert control["alignment"]["rechecked_control_pairs"] == 61
+    assert control["alignment"]["rechecked_pairs"] == control["alignment"]["rechecked_control_pairs"] == nearby
     assert control["peaks"]["control_fragments"] == 61
 
     missing = subprocess.run(args + ["--refine-peaks", "-o", "missing-aligner"], cwd=work,
@@ -173,9 +150,54 @@ def test_refinement(binary, work, reference, have_bowtie):
                    cwd=work, env={**os.environ, "PATH": str(work)}, check=True)
     rejected = json.loads((work / "rejected/metrics.json").read_text())
     assert rejected["alignment"]["mapped_fragments"] == 1
-    assert rejected["alignment"]["unmapped"] == 61
+    assert rejected["alignment"]["unmapped"] == nearby
     assert set(read_pairs(work / "rejected.cgf")) == {13000}
     assert not (work / "rejected/peaks.narrowPeak").read_bytes()
+
+
+def test_repetitive_anchors(binary, docker_image, work):
+    # One mate has 128 exact hits. Its partner resolves to one or two
+    # blocks, with extra decoys outside the concordance window.
+    rng = random.Random(86)
+
+    def bases(n):
+        return "".join(rng.choices("ACGT", k=n))
+
+    first = bases(100)
+    blocks = [first + bases(600) for _ in range(128)]
+    reads, expected = [], []
+    # The final case exceeds the placement budget on both mates.
+    for copies, decoys in [((33, 81), 0), ((6,), 0), ((12, 43), 9), ((17, 69), 128)]:
+        second = bases(100)
+        for i in copies:
+            blocks[i] = blocks[i][:180] + second + blocks[i][280:]
+        blocks.extend(bases(180) + second + bases(420) for _ in range(decoys))
+        starts = [block * len(blocks[0]) + 1 for block in copies]
+        positions = [((b"repeat", pos, False), (b"repeat", pos + 180, True)) for pos in starts]
+        for step in (1, -1):
+            # Vary the input ordinal to sample different subsets of copies.
+            reads.extend([(first, rc(second))[::step]] * 96)
+            expected.extend([(1 if len(copies) > 1 else 42, [p[::step] for p in positions], decoys)] * 96)
+    (work / "ref.fa").write_text(">repeat\n" + "".join(blocks) + "\n")
+    build_index(work, docker_image)
+
+    for i in range(2):
+        fastq(work / f"repeat{i}.fq", ((f"pair{j}", pair[i]) for j, pair in enumerate(reads)))
+    subprocess.run([binary, "bowtie2", "-xref", "-1repeat0.fq", "-2repeat1.fq", "--very-sensitive",
+                    "--reorder", "--batch-size", "17", "-S", "repeat.sam"], cwd=work, check=True)
+    placements = list(primary_pairs(work / "repeat.sam"))
+    assert len(placements) == len(reads)
+    sampled_hits = 0
+    for i, (name, mq, positions, _) in enumerate(placements):
+        assert name == f"pair{i}".encode()
+        expected_mq, allowed, decoys = expected[i]
+        if decoys == 128:
+            # Both candidate lists can miss the two concordant pairs.
+            if mq < 0:
+                continue
+            sampled_hits += 1
+        assert mq == expected_mq and positions in allowed, (i, mq, positions)
+    assert sampled_hits > 0
 
 
 def test_align(binary, docker_image, work):
@@ -204,9 +226,6 @@ def test_align(binary, docker_image, work):
     template = a[6700:6800]
     alternative = "".join(rc(c) if i in range(25, 80, 8) else c for i, c in enumerate(template))
     b = b[:14000] + alternative + b[14100:]
-    # Near-copy of the refinement pair with one mismatch per mate.
-    decoy = "".join(rc(c) if i in (42, 172) else c for i, c in enumerate(a[9000:9180]))
-    b = b[:13000] + decoy + b[13180:]
     # Mate rescue cases on contig b. A second copy of one mate inside the pair
     # window, a homopolymer that ends three bases short of another window, and
     # fourteen exact decoys of a read whose true placement has three mismatches.
@@ -386,8 +405,9 @@ def test_align(binary, docker_image, work):
             if not row.startswith(b"@")] == [77, 141]
     bam_args = paired[:-2] + ["--emit-bam", "pairs.bam"]
     bam = subprocess.run(bam_args, cwd=work, capture_output=True)
-    test_refinement(binary, work, a, bam.returncode == 0 and shutil.which("bowtie2"))
     if bam.returncode == 0:
+        if shutil.which("bowtie2"):
+            test_refinement(binary, work, a)
         assert not bam.stdout
         decoded = gzip.decompress((work / "pairs.bam").read_bytes())
         assert decoded.startswith(b"BAM\x01") and b"@SQ\tSN:a" in decoded
@@ -542,4 +562,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nvichip-align-") as directory:
         test_align(args.binary.resolve(), args.docker_image, Path(directory))
+        repeat_work = Path(directory) / "repeats"
+        repeat_work.mkdir()
+        test_repetitive_anchors(args.binary.resolve(), args.docker_image, repeat_work)
     print("PASS: single-end, local, paired-end and dovetail alignment regressions")
