@@ -1,4 +1,5 @@
 #include "refine_peaks.hpp"
+#include "nvichip/aligner_gpu.cuh"
 #include "nvichip/fastq_reader.hpp"
 
 #include <algorithm>
@@ -21,7 +22,6 @@
 #endif
 
 namespace nvichip {
-#ifdef NVICHIP_HTS
 namespace {
 
 // The pileup and the local background both affect where a peak ends.
@@ -55,7 +55,7 @@ std::vector<uint32_t> select_pairs(const CliArgs& a, const std::vector<Peak>& pe
         // Revisit passing pairs and plausible near misses, including exact
         // ties in repeats. Below the cutoff, skip discarded PCR copies.
         const auto mapq = a.filter.require_both_mates ? f.mapq_min : f.mapq_max;
-        if (a.refinement == PeakRefinement::Selective && mapq < a.filter.min_mapq) {
+        if (a.refinement != PeakRefinement::All && mapq < a.filter.min_mapq) {
             if (a.filter.duplicate_policy == DuplicatePolicy::Remove && (f.flags & FRAG_DUPLICATE)) continue;
             if (mapq < 10 && f.score < -a.align.mismatch_max) continue;
         }
@@ -67,6 +67,7 @@ std::vector<uint32_t> select_pairs(const CliArgs& a, const std::vector<Peak>& pe
     return selected;
 }
 
+#ifdef NVICHIP_HTS
 // Anonymous buffers are inherited only for the duration of a local Bowtie2
 // invocation. No named FASTQ or SAM intermediate is created on disk.
 struct Buffer {
@@ -196,19 +197,27 @@ void apply_pairs(const Buffer& output, const std::vector<ContigInfo>& contigs, s
         throw std::runtime_error("Unexpected trailing Bowtie2 records during peak refinement");
 }
 
-} // namespace
 #endif
+} // namespace
 
-void refine_pairs(const CliArgs& a, bool control, const std::vector<ContigInfo>& contigs,
+void refine_pairs(const CliArgs& a, bool control, const Bt2Index& index,
                   const std::vector<Peak>& peaks, InputPairs& input, AlignStats& stats) {
-#ifdef NVICHIP_HTS
     if (peaks.empty()) return;
+    const auto& contigs = index.contigs();
     auto selected = select_pairs(a, peaks, input.rows, contigs.size());
     if (selected.empty()) return;
     const auto& cfg = a.align;
+    const auto& first = control ? a.ctrl_r1 : a.r1_files;
+    const auto& second = control ? a.ctrl_r2 : a.r2_files;
+    if (a.refinement == PeakRefinement::Gpu) {
+        realign_pairs_gpu(index, first, second, cfg, selected, input.rows, stats);
+        stats.rechecked_pairs = selected.size();
+        return;
+    }
+#ifdef NVICHIP_HTS
     const int threads = std::max(1, cfg.threads / 2);
-    FastqReader r1(control ? a.ctrl_r1 : a.r1_files, 6, 2, false, threads, cfg.input);
-    FastqReader r2(control ? a.ctrl_r2 : a.r2_files, 6, 2, false, threads, cfg.input);
+    FastqReader r1(first, 6, 2, false, threads, cfg.input);
+    FastqReader r2(second, 6, 2, false, threads, cfg.input);
     // Bound the size of both in-memory FASTQ buffers and the SAM response.
     auto remaining = std::span<const uint32_t>(selected);
     while (!remaining.empty()) {

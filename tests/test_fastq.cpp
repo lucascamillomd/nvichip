@@ -273,6 +273,28 @@ void test_replay(const Inputs& in) {
     char data[256];
     const auto n = std::fread(data, 1, sizeof(data), out.get());
     check(string(data, n) == first + last, "replay lost FASTQ comments or applied trimming early");
+
+    // GPU replay decodes a sparse subset directly, preserving lane order
+    // and the original skip, trimming and length limit.
+    const auto c = in.write("mate-a", record("skip") + record("one/2"));
+    const auto d = in.write("mate-b", record("two") + record("three/2"), "wb");
+    AlignConfig cfg;
+    cfg.input = options;
+    cfg.input.upto = 3;
+    cfg.batch_size = 1;
+    cfg.emit_sam = true;
+    const uint32_t selected[] = {0, 2};
+    FastqPipeline input(cfg, {a, b}, {c, d}, selected);
+    double seconds = 0;
+    for (const auto& name : {"one", "three"}) {
+        const auto* batch = input.next(seconds);
+        check(batch && batch->first.names == std::vector<string>{name} && batch->first.names == batch->second.names,
+              "GPU refinement lost the original pair order");
+        check(batch->first.raw_seqs[0] == "CGT" && batch->second.raw_seqs[0] == "CGT", "replay trimming");
+    }
+    check(!input.next(seconds), "read past selected pairs");
+    FastqPipeline past_limit(cfg, {a, b}, {c, d}, missing);
+    expect_error([&] { past_limit.next(seconds); }, "range");
 }
 } // namespace
 

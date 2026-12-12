@@ -6,6 +6,8 @@
 
 namespace nvichip {
 
+struct DeviceLibrary;
+
 struct BedRegion {
     int32_t tid = -1;
     int32_t start = 0;
@@ -34,7 +36,8 @@ void count_peak_overlaps(
     int32_t se_extension_bp,
     std::vector<Peak>& peaks,
     PeakCallStats& stats,
-    int32_t shift_bp = 0
+    int32_t shift_bp = 0,
+    const DeviceLibrary* resident = nullptr
 );
 
 } // namespace nvichip

@@ -74,21 +74,22 @@ Duplicate selection groups single reads by strand and 5' coordinate and pairs by
 
 ### Refine paired-end peaks
 
-Use `--refine-peaks` for closer agreement with a Bowtie2 workflow. This requires an HTSlib build, `bowtie2` on `PATH`, a complete Bowtie2 index and regular FASTQ files that can be read twice. It works with paired end-to-end `run` and all-paired `batch` inputs.
+Refinement works with paired end-to-end `run` and all-paired `batch` inputs. Use regular FASTQ files that nvichip can read twice. The following example writes peaks, counts and quality metrics.
 
 ```bash
 nvichip run -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz \
-  --very-sensitive --refine-peaks -p 14 --peaks-only -o refined
+  --very-sensitive --refine-peaks -p 14 -o refined
 ```
 
 nvichip calls preliminary peaks on the GPU. It extends each interval to cover the fragment span limit, peak gap, broad extension and half the local background window where applicable. It selects treatment and control pairs whose initial alignment overlaps those regions.
 
-- `--refine-peaks` rechecks pairs passing the MAPQ cutoff. Below the cutoff it skips duplicates slated for removal and keeps pairs with MAPQ at least 10 or an alignment score within one maximum mismatch penalty of perfect.
-- `--refine-peaks=all` rechecks every mapped pair in those regions. This can take much longer in repetitive regions or libraries with many peaks.
+- `--refine-peaks` uses Bowtie2 to recheck pairs passing the MAPQ cutoff. Below the cutoff it skips duplicates slated for removal and keeps pairs with MAPQ at least 10 or an alignment score within one maximum mismatch penalty of perfect.
+- `--refine-peaks=gpu` selects the same pairs. It keeps the index on the GPU and searches for competing placements even after a unique exact match or two direct pair matches. It preserves the original pair numbers for tie breaking. The CPU still decompresses the input. This mode works without HTSlib or the Bowtie2 executable.
+- `--refine-peaks=all` uses Bowtie2 to recheck every mapped pair in those regions. This can take much longer in repetitive regions or libraries with many peaks.
 
-Bowtie2 realigns the selected pairs against the full genome using `-p` threads. nvichip then repeats duplicate marking, filtering and peak calling across the entire library before masking. This cannot revisit unmapped pairs or pairs placed outside the selected regions. No reference peak file is needed.
+The two Bowtie2 modes require a complete index, an HTSlib build and `bowtie2` on `PATH`. Set the number of Bowtie2 threads with `-p`. All modes realign the selected pairs against the full genome, then repeat duplicate marking, filtering and peak calling across the entire library before masking. Unmapped pairs and pairs placed outside the selected regions stay unchanged. No reference peak file is needed.
 
-Allow about 36 bytes of extra host memory per input pair, plus Bowtie2 and temporary buffers. FASTQ and SAM batches stay in memory. Omit `--peaks-only` to see `alignment.rechecked_pairs`, `rechecked_control_pairs` and `refinement_s` in `metrics.json`. The alignment stage counts describe the initial GPU search. Mapped totals and downstream metrics reflect the final placements. With `run`, use `--emit-cgf` to export the final fragments. Refinement cannot be combined with `-S` or `--emit-bam`.
+Allow about 36 bytes of extra host memory per input pair, plus temporary buffers and the chosen aligner's index. Omit `--peaks-only` to see `refinement_backend`, `rechecked_pairs`, `rechecked_control_pairs` and `refinement_s` under `alignment` in `metrics.json`. The alignment stage counts describe the initial GPU search. Mapped totals and downstream metrics reflect the final placements. With `run`, use `--emit-cgf` to export the final fragments. Refinement cannot be combined with `-S` or `--emit-bam`.
 
 ### Existing alignments and fragments
 

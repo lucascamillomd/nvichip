@@ -71,7 +71,17 @@ def read_sam(path):
     return rows
 
 
-def test_refinement(binary, work, reference):
+def compare_qc(first, second):
+    assert (first / "per_peak_counts.tsv").read_bytes() == (second / "per_peak_counts.tsv").read_bytes()
+    a = json.loads((first / "metrics.json").read_text())
+    b = json.loads((second / "metrics.json").read_text())
+    for section in ("alignment", "filter", "spp", "peaks"):
+        for key, value in a[section].items():
+            if not key.endswith("_s"):
+                assert b[section][key] == value, (second, section, key, value, b[section][key])
+
+
+def test_refinement(binary, work, reference, have_bowtie):
     # The last pair lies outside the preliminary peak's background window.
     # Keep the original FASTQ comments, skip one pair and trim both reads.
     starts = [500, *range(300, 360), 300, 13000]
@@ -84,9 +94,41 @@ def test_refinement(binary, work, reference):
     args = [binary, "run", "-xref", "-1refine1.fq", "-2refine2.fq", "-s1", "-5", "1",
             "--very-sensitive", "--batch-size", "17", "--nolambda", "-g", "30000",
             "--min-length", "30", "-p2"]
+    # Run with no external aligner available, including on a minimal build.
+    standalone = {**os.environ, "PATH": str(work)}
+    gpu = args + ["--refine-peaks=gpu", "--control-1", "refine1.fq", "--control-2", "refine2.fq"]
+    subprocess.run(gpu + ["--emit-cgf", "gpu.cgf", "-o", "gpu"], cwd=work, env=standalone, check=True)
+    metrics = json.loads((work / "gpu/metrics.json").read_text())
+    assert metrics["alignment"]["refinement_backend"] == "gpu"
+    assert metrics["alignment"]["rechecked_pairs"] == metrics["alignment"]["rechecked_control_pairs"] == 61
+    assert metrics["filter"]["duplicates"] == 1 and metrics["peaks"]["called"] == 1
+    assert set(read_pairs(work / "gpu.cgf")) == set(starts[1:])
+    subprocess.run(gpu + ["--batch-size", "64", "-o", "gpu-resident"],
+                   cwd=work, env=standalone, check=True)
+    compare_qc(work / "gpu", work / "gpu-resident")
+    assert (work / "gpu/peaks.narrowPeak").read_bytes() == (work / "gpu-resident/peaks.narrowPeak").read_bytes()
+
+    # Pair 0 has a unique exact placement and a competitor on b. At low
+    # quality, two substitutions cost only four points across both mates.
+    for mate in (1, 2):
+        with (work / f"near{mate}.fq").open("w") as stream:
+            for i in range(60):
+                start = 9000 + i
+                seq = reference[start:start+50] if mate == 1 else rc(reference[start+130:start+180])
+                stream.write(f"@near{i}/{mate}\n{seq}\n+\n{('!' if i == 0 else 'I') * 50}\n")
+    for mode, flags in [("initial", []), ("checked", ["--refine-peaks=gpu"])]:
+        subprocess.run([binary, "run", "-xref", "-1near1.fq", "-2near2.fq", "--very-sensitive",
+                        "--min-length", "30", "-g", "30000", "--nolambda", "--batch-size", "17",
+                        "--emit-cgf", mode + ".cgf", "-o", mode, *flags], cwd=work, env=standalone, check=True)
+    assert read_pairs(work / "initial.cgf")[9000] == (180, 42)
+    assert 9000 not in read_pairs(work / "checked.cgf")
+
+    if not have_bowtie:
+        return
     subprocess.run(args + ["--refine-peaks", "--emit-cgf", "refined.cgf", "-o", "refined"],
                    cwd=work, check=True)
     metrics = json.loads((work / "refined/metrics.json").read_text())
+    assert metrics["alignment"]["refinement_backend"] == "bowtie2"
     assert metrics["alignment"]["rechecked_pairs"] == 61
     assert metrics["filter"]["duplicates"] == 1
     assert metrics["peaks"]["called"] == 1
@@ -162,6 +204,9 @@ def test_align(binary, docker_image, work):
     template = a[6700:6800]
     alternative = "".join(rc(c) if i in range(25, 80, 8) else c for i, c in enumerate(template))
     b = b[:14000] + alternative + b[14100:]
+    # Near-copy of the refinement pair with one mismatch per mate.
+    decoy = "".join(rc(c) if i in (42, 172) else c for i, c in enumerate(a[9000:9180]))
+    b = b[:13000] + decoy + b[13180:]
     # Mate rescue cases on contig b. A second copy of one mate inside the pair
     # window, a homopolymer that ends three bases short of another window, and
     # fourteen exact decoys of a read whose true placement has three mismatches.
@@ -341,9 +386,8 @@ def test_align(binary, docker_image, work):
             if not row.startswith(b"@")] == [77, 141]
     bam_args = paired[:-2] + ["--emit-bam", "pairs.bam"]
     bam = subprocess.run(bam_args, cwd=work, capture_output=True)
+    test_refinement(binary, work, a, bam.returncode == 0 and shutil.which("bowtie2"))
     if bam.returncode == 0:
-        if shutil.which("bowtie2"):
-            test_refinement(binary, work, a)
         assert not bam.stdout
         decoded = gzip.decompress((work / "pairs.bam").read_bytes())
         assert decoded.startswith(b"BAM\x01") and b"@SQ\tSN:a" in decoded
@@ -461,8 +505,8 @@ def test_align(binary, docker_image, work):
                 assert direct[key][name] == value, (key, name)
 
 
-    # Compare the GPU-resident path with the host/QC path on a library
-    # with a visible peak, many duplicate endpoints and a diagnostic cap.
+    # CGF export forces a host copy. Compare it with resident QC and
+    # peaks-only runs, including duplicates and a diagnostic sample.
     fastq(work / "pile.fq", [(f"p{i}", a[300+i%100:350+i%100]) for i in range(200)])
     for suffix, opts in [
         ("fixed", ["--extsize", "130"]),
@@ -470,15 +514,19 @@ def test_align(binary, docker_image, work):
         ("control", ["--extsize", "130", "--control-u", "se.fq"]),
         ("broad", ["--broad", "--extsize", "130"]),
         ("retained", ["--duplicate-policy", "retain_marked"]),
+        ("retained-broad", ["--broad", "--duplicate-policy", "retain_marked"]),
     ]:
         destination = "only-" + suffix
         common = [binary, "run", "-xref", "-Upile.fq", "--batch-size", "17", "--min-mapq", "0",
                   "--min-length", "30", "--nolambda", "-g", "1000000", *opts]
         subprocess.run(common + ["-o", "full-" + suffix], cwd=work, check=True)
+        subprocess.run(common + ["-o", "host-" + suffix, "--emit-cgf", suffix + ".cgf"], cwd=work, check=True)
+        compare_qc(work / ("host-" + suffix), work / ("full-" + suffix))
         subprocess.run(common + ["-o", destination, "--peaks-only"], cwd=work, check=True)
         files = list((work / destination).iterdir())
         assert len(files) == 1 and files[0].name.endswith("Peak")
         assert files[0].read_bytes() == (work / ("full-" + suffix) / files[0].name).read_bytes()
+        assert files[0].read_bytes() == (work / ("host-" + suffix) / files[0].name).read_bytes()
         if suffix == "fixed":
             assert files[0].stat().st_size > 0
     subprocess.run([binary, "run", "-xref", "-Upile.fq", "--peaks-only", "-S", "raw.sam",

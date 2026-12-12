@@ -54,7 +54,7 @@ endif
 BIN := $(BUILD_DIR)/nvichip
 LIB_SRCS := aligner_gpu.cu bt2_index.cu dedup_filter_gpu.cu spp_gpu.cu macs3_gpu.cu \
             cli.cpp alignment_input.cpp refine_peaks.cpp output_paths.cpp selection.cpp sam_writer.cpp sam_trace.cpp \
-            fastq_reader.cpp mask_overlap.cpp io_outputs.cpp
+            fastq_reader.cpp mask_overlap.cu io_outputs.cpp
 LIB_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(LIB_SRCS)))
 TEST_BINS := $(addprefix $(BUILD_DIR)/,test_fastq test_selection test_unit peak_regression)
 TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_fastq.cpp.o test_selection.cpp.o test_unit.cu.o peak_regression.cu.o)

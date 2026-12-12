@@ -1,13 +1,41 @@
 # Performance and agreement
 
-## FASTQ to peaks
+## Peaks and QC from trimmed FASTQ
+
+We tested two mouse libraries on an RTX 4090 (24 GB) and a Core i9-14900KF (24 cores, 32 threads) with 64 GiB of RAM, Ubuntu 22.04 under WSL 2. Both libraries were used during development. Each comparison starts with identical trimmed, gzipped FASTQ files and a prebuilt GRCm39 index. It excludes downloading, sampling raw reads, trimming and building the index.
+
+| Input and mode | nvichip peaks only | nvichip with QC | CPU with QC | Speedup with QC | Using earlier CPU stages¹ |
+|---|---:|---:|---:|---:|---:|
+| Single-end, default | 4.51 s | 4.51 s | 507.493 s | 112.6× | 111.8× |
+| Paired-end, default | 13.05 s | 13.04 s | 1,398.753 s | 107.3× | 105.7× |
+| Paired-end, `--refine-peaks=gpu` | — | 15.34 s | 1,398.753 s | 91.2× | 89.8× |
+| Paired-end, `--refine-peaks` | — | 19.34 s | 1,398.753 s | 72.3× | 71.2× |
+
+¹ The last column divides the [CPU time through peak calling](#inputs-and-reference-settings) by the nvichip time with QC. The speedup column includes the CPU's separate QC stage. We checked the paired-end peak-calling log and corrected its time from 97.113 to 97.123 s.
+
+We timed both output options for the default modes. Median times differed by less than 0.01 s in each case, well within the variation between runs. The two refinement modes were timed with QC only in this session.
+
+The [24 timed runs](docs/qc-runs.csv) record process wall time, launch order, starting GPU load and SHA-256 checksums. Each nvichip time is the median of four fresh processes, reversing the order each round. The files may have been in the OS cache. The starting GPU load ranged from 69% to 99%. We built with HTSlib 1.20 and libdeflate 1.22. Paired runs used `--very-sensitive -p 14`. The Bowtie2 recheck used 2.5.5.
+
+The default `run` writes peaks, `metrics.json` and `per_peak_counts.tsv`. The QC run also writes any masked peaks. It includes alignment rate, usable and duplicate counts, library complexity (NRF, PBC1 and PBC2), peak counts, fraction of reads in peaks (FRiP) and strand correlation for the single-end sample. It writes no SAM or BAM. For both libraries, `--peaks-only` produced the same retained peaks as the default. In all four modes, the GPU overlap counts, per-peak files and non-timing QC fields matched the previous host calculation.
+
+The CPU comparison uses one recorded Tree of Life Clock (ToLC) workflow per library. We summed successful stage times through `measure_qc`, including alignment files and container overhead. The CPU also measures fragment sizes and coverage by genomic region. nvichip does not produce ToLC's `measurements.json` or `peak_bundle.json`. These ratios compare the two workflows through their respective QC outputs. Neither includes downstream assessment or embedding.
+
+| Library | CPU FRiP | Default nvichip FRiP | nvichip peaks | CPU peaks |
+|---|---:|---:|---:|---:|
+| Single-end | 9.2260% | 9.2276% | 30,194 | 30,187 |
+| Paired-end | 0.0462% | 0.0450% | 31 | 31 |
+
+The paired sample falls below ToLC's relaxed FRiP threshold of 0.1% and its embedding minimum of 200 peaks in both workflows. Agreement on these 31 peaks says little about other libraries.
+
+## Earlier peaks-only benchmarks
 
 We tested two mouse libraries used in development. Both nvichip binaries came from public checkouts built with Ubuntu 22.04 libraries for the same RTX 4090. We alternated the builds and reversed their order each round. Each GPU column gives the median of four runs.
 
 | Input | CPU workflow | Earlier `7fbed24` | Reviewed `7cd8114` | CPU / reviewed | Peak Jaccard |
 |---|---:|---:|---:|---:|---:|
 | 29,291,220 single-end reads | 503.812 s | 5.813 s | 5.958 s | 84.6× | 99.79% |
-| 9,442,493 read pairs | 1,377.703 s | 19.522 s | 19.665 s | 70.1× | 98.38% |
+| 9,442,493 read pairs | 1,377.713 s | 19.522 s | 19.665 s | 70.1× | 98.38% |
 
 Median wall time rose 2.5% for single-end reads and 0.7% for pairs. Variation between runs exceeded both differences. GPU utilization was 93% to 100% immediately before launch.
 
@@ -41,7 +69,10 @@ Both runs used the same nuclear contig list, effective genome size of 2,654,605,
 | Alignment and samtools | 323.061 s | 1,213.833 s |
 | Filtering | 22.016 s | 66.757 s |
 | Fragment length estimation | 4.161 s | Uses observed fragments |
-| Peak calling and output | 154.574 s | 97.113 s |
+| Peak calling and output | 154.574 s | 97.123 s |
+| **Through peaks** | **503.812 s** | **1,377.713 s** |
+| QC measurement | 3.681 s | 21.040 s |
+| **Through QC** | **507.493 s** | **1,398.753 s** |
 
 - **Single-end** used the full 50-base SRR2922261 library, LIB002455. Both runs used the same artefact mask. nvichip estimated the fragment length without a supplied value.
 - **Paired-end** used SRR6267315, LIB002300, an H3K27ac library. Tree of Life sampled 10 million of 26,973,935 raw pairs with seed 42. Repeating the selection and fastp trimming reproduced both production gzip files by SHA-256. Bowtie2 ran with 14 threads. Both aligners used `--very-sensitive`. Neither caller applied a mask.
@@ -59,13 +90,16 @@ The paired run retained 6,061,418 GPU fragments and 6,040,567 CPU fragments. Eve
 
 ### Paired-end refinement
 
-On the same 9,442,493 pairs from SRR6267315, we tested [optional Bowtie2 refinement](docs/usage.md#refine-paired-end-peaks). The GPU selected regions from its own preliminary calls. The reference peak file was used only for evaluation. All three modes produced 31 peaks with a one-to-one overlap against the reference, so we could measure the absolute difference at each of 62 endpoints.
+On the same 9,442,493 pairs from SRR6267315, we tested [GPU and Bowtie2 refinement](docs/usage.md#refine-paired-end-peaks). nvichip selected regions from its own preliminary calls. The reference peak file was used only for evaluation. All four modes produced 31 peaks with a one-to-one overlap against the reference, so we could measure the absolute difference at each of 62 endpoints.
 
 | Mode | Pairs rechecked | Both ends exact | Starts exact | Ends exact | Within 1 bp | Mean difference | Largest difference |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | GPU only | 0 | 15/31 | 16/31 | 20/31 | 43/62 | 3.06 bp | 36 bp |
+| `--refine-peaks=gpu` | 34,101 | 16/31 | 18/31 | 22/31 | 45/62 | 2.66 bp | 36 bp |
 | `--refine-peaks` | 34,101 | 25/31 | 27/31 | 25/31 | 56/62 | 0.48 bp | 12 bp |
 | `--refine-peaks=all` | 999,702 | 27/31 | 27/31 | 29/31 | 58/62 | 0.26 bp | 6 bp |
+
+Both selective modes rechecked 0.36% of the library. The GPU kept its index loaded and looked for competitors to exact and directly paired hits. It retained 6,061,405 pairs. The peaks shared 11,574 of 11,739 bases with the reference (98.59% Jaccard). See the [QC timings](#peaks-and-qc-from-trimmed-fastq) for this mode. The earlier peaks-only session below tested the two Bowtie2 modes.
 
 | Mode | Filtered pairs | Shared bases | Union bases | Jaccard | Wall time | CPU workflow / wall time |
 |---|---:|---:|---:|---:|---:|---:|
@@ -73,7 +107,7 @@ On the same 9,442,493 pairs from SRR6267315, we tested [optional Bowtie2 refinem
 | `--refine-peaks` | 6,061,325 | 11,668 | 11,698 | 99.74% | 20.09 s | 68.6× |
 | `--refine-peaks=all` | 6,061,342 | 11,683 | 11,699 | 99.86% | 213.94 s | 6.4× |
 
-We timed this comparison in a separate session on the same Core i9-14900KF and RTX 4090 with `--very-sensitive -p 14 --peaks-only`. The first two rows are medians of [four runs each](docs/refinement-runs.csv), reversing order each round. GPU load before launch ranged from 68% to 97%. Each mode produced identical peak files each time. The last row is one run with 71% starting load. Ratios use the same recorded 1,377.703 s CPU workflow as above, including its additional outputs.
+We timed this comparison in a separate session on the same Core i9-14900KF and RTX 4090 with `--very-sensitive -p 14 --peaks-only`. The first two rows are medians of [four runs each](docs/refinement-runs.csv), reversing order each round. GPU load before launch ranged from 68% to 97%. Each mode produced identical peak files each time. The last row is one run with 71% starting load. Ratios use the recorded 1,377.713 s CPU workflow through peak calling.
 
 Bowtie2 2.5.5 realigned the selected pairs against the full index. The 10 kb local background window extended the search 5 kb on either side of each preliminary peak. Rechecking just 0.36% of pairs added 7.18 s to the median time. The cost can grow substantially on libraries with more peaks. Four intervals still differed even after rechecking all nearby pairs. Reads unmapped or placed elsewhere on the first pass are outside this search. These 31 peaks are a development example, too few to estimate agreement on new libraries.
 
@@ -133,7 +167,7 @@ We also compared `macs3 callpeak` against MACS3 3.0.4 on 60 synthetic BED and BE
 
 ## Run the checks
 
-The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. Its refinement cases also need HTSlib and `bowtie2` on `PATH`. Run them in the repository with Python 3.
+The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. The GPU refinement tests also run on a minimal build. The Bowtie2 refinement cases require HTSlib and `bowtie2` on `PATH`. Run them in the repository with Python 3.
 
 ```bash
 make test-host
@@ -141,7 +175,7 @@ make -j4 test
 python3 tests/align_regression.py
 ```
 
-To compare your own libraries, match the reference index, contigs, duplicate policy, effective genome size, mask and cutoffs. Replace the example paths and genome size. Run each timing in a fresh directory without `--profile` or alignment exports. The [peak comparison](tests/compare_peaks.py) reads plain or gzipped narrowPeak, broadPeak and BED files.
+To compare your own libraries, match the reference index, contigs, duplicate policy, effective genome size, mask and cutoffs. Replace the example paths and genome size. Run each timing in a fresh directory without `--profile` or alignment exports. For the QC comparison, omit `--peaks-only` and repeat the paired command with `--refine-peaks=gpu` and `--refine-peaks`. The [peak comparison](tests/compare_peaks.py) reads plain or gzipped narrowPeak, broadPeak and BED files.
 
 ```bash
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -U reads.fq.gz \

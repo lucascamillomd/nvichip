@@ -112,7 +112,8 @@ void call_and_write(CliArgs& a, const std::vector<ContigInfo>& contigs,
     else apply_artefact_mask(called, mask, kept, removed);
     stats.peaks_masked = removed.size();
     stats.peaks_retained = kept.size();
-    if (!a.peaks_only) count_peak_overlaps(treatment, contigs, paired, overlap_length, kept, stats, a.peak.shift);
+    if (!a.peaks_only)
+        count_peak_overlaps(treatment, contigs, paired, overlap_length, kept, stats, a.peak.shift, device_treat);
 
     const OutputPaths files(a);
     write_peaks_file(files.peaks, kept, contigs, a.peak.mark_class, a.name, a.peak.trackline);
@@ -224,10 +225,13 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
                      Clock::time_point start, bool batch) {
     const auto& contigs = index.contigs();
     fs::create_directories(a.outdir);
-    const bool needs_spp = !a.align.paired && a.peak.mark_class == MarkClass::Narrow &&
-                           !a.peak.extsize && !a.no_spp;
+    const bool narrow = a.peak.mark_class == MarkClass::Narrow;
+    const bool needs_spp = !a.align.paired && !a.no_spp &&
+                           (narrow ? !a.peak.extsize : !a.peaks_only && !a.frip_extsize);
     const bool refine = a.refinement != PeakRefinement::Off;
-    const bool resident = a.peaks_only && a.filter.usable_cap <= 0;
+    // Depth sampling and CGF export use host rows. Peak calling and QC
+    // can share the filtered GPU rows, including after refinement.
+    const bool resident = a.filter.usable_cap <= 0;
     InputPairs original, original_ctrl;
     DeviceLibrary device_treatment, device_control;
     const bool can_bin = a.filter.duplicate_policy == DuplicatePolicy::Remove;
@@ -253,7 +257,8 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
     const bool has_ctrl = !a.ctrl_se.empty() || !a.ctrl_r1.empty();
     Fragments ctrl;
     if (has_ctrl) ctrl = align_filter(true, ctrl_alignment, ctrl_filter);
-    if (!batch) index.release_gpu();
+    const bool gpu_replay = a.refinement == PeakRefinement::Gpu;
+    if (!batch && !gpu_replay) index.release_gpu();
 
     if (refine) {
         auto refine_start = Clock::now();
@@ -263,7 +268,7 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
                        preliminary_stats, dt, has_ctrl ? dc : nullptr);
         auto recheck = [&](bool control, InputPairs& pairs, Fragments& calling, AlignStats& aln,
                            FilterStats& filtered, DeviceLibrary* resident_library) {
-            refine_pairs(a, control, contigs, preliminary, pairs, aln);
+            refine_pairs(a, control, index, preliminary, pairs, aln);
             if (aln.rechecked_pairs) {
                 // A changed placement can change the duplicate winner away from
                 // the initial peak too. Recompute eligibility genome-wide.
@@ -276,6 +281,8 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
         };
         recheck(false, original, treatment, alignment, filter, dt);
         if (has_ctrl) recheck(true, original_ctrl, ctrl, ctrl_alignment, ctrl_filter, dc);
+        if (!batch && gpu_replay) index.release_gpu();
+        alignment.gpu_refinement = gpu_replay;
         alignment.rechecked_control_pairs = ctrl_alignment.rechecked_pairs;
         alignment.refinement_time_s = seconds_since(refine_start);
         if (!a.quiet) std::fprintf(stderr, "[nvichip refine] preliminary=%zu treatment_pairs=%lld "

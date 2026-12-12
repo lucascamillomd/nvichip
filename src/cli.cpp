@@ -58,8 +58,9 @@ Inputs and outputs
   -S, --emit-sam FILE       SE or PE SAM output, - for stdout (default in bowtie2 mode)
   --emit-bam FILE           Unsorted BAM instead of SAM, - for stdout (requires HTSlib)
   --peaks-only              Write only the retained peak file and any explicitly requested export
-  --refine-peaks[=all]      Recheck pairs near preliminary peaks with CPU Bowtie2, then call again
-                            Paired end-to-end run or batch. =all includes weak and duplicate pairs
+  --refine-peaks[=all|gpu]  Recheck pairs near preliminary peaks, then call again (paired end-to-end)
+                            Default uses Bowtie2. =all includes weak and duplicate pairs in Bowtie2
+                            =gpu checks competitors on the GPU without Bowtie2 or HTSlib
   --quiet                   Suppress progress and summary messages
   --xeq                     Use = and X for matches and substitutions in CIGAR
   --no-unal --no-hd --no-sq Suppress unmapped records, the header, or reference lines
@@ -265,9 +266,10 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (arg == "--refine-peaks") {
             if (a.subcmd != "run" && a.subcmd != "batch")
                 throw std::runtime_error("--refine-peaks requires run or batch");
-            if (attached && *attached != "all")
-                throw std::runtime_error("Use --refine-peaks or --refine-peaks=all");
-            a.refinement = attached ? PeakRefinement::All : PeakRefinement::Selective;
+            if (!attached) a.refinement = PeakRefinement::Selective;
+            else if (*attached == "all") a.refinement = PeakRefinement::All;
+            else if (*attached == "gpu") a.refinement = PeakRefinement::Gpu;
+            else throw std::runtime_error("Use --refine-peaks, --refine-peaks=all or --refine-peaks=gpu");
             attached.reset();
         }
         else if (arg == "--quiet") a.quiet = true;
@@ -565,7 +567,8 @@ CliArgs parse_cli(int argc, char** argv) {
         if (a.align.emit_sam)
             throw std::runtime_error("--refine-peaks cannot export first-pass SAM or BAM. Use --emit-cgf for refined fragments");
 #ifndef NVICHIP_HTS
-        throw std::runtime_error("--refine-peaks requires HTSlib and bowtie2 on PATH");
+        if (a.refinement != PeakRefinement::Gpu)
+            throw std::runtime_error("--refine-peaks requires HTSlib and bowtie2 on PATH, or use --refine-peaks=gpu");
 #endif
     }
     if (a.subcmd != "batch") resolve_presets(a);

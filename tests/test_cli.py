@@ -88,6 +88,7 @@ def check(binary, work):
     run("run", "-xidx", "-1a", "-2b", "-Sout.sam", "--refine-peaks", expect="--emit-cgf")
     run("run", "-xidx", "-1-", "-2b", "--refine-peaks",
         expect="regular FASTQ" if "--htslib" in sys.argv else "HTSlib")
+    run("run", "-xidx", "-1-", "-2b", "--refine-peaks=gpu", expect="regular FASTQ")
     run("bowtie2", "-xidx", "-Uone", "-Sout.sam", "--emit-bam", "out.bam", expect="one SAM")
     if "--htslib" in sys.argv:
         run("bowtie2", "-xidx", "-Uone", "--no-sq", "--emit-bam", "out.bam", expect="requires the reference")
