@@ -81,6 +81,13 @@ def check(binary, work):
     run("bowtie2", "-xidx", "-Uone", "-u0", expect="--upto")
     run("bowtie2", "-xidx", "-Uone", "-5", "-1", expect="Invalid value")
     run("bowtie2", "-xidx", "-Uone", "--peaks-only", expect="peak command")
+    run("align", "-xidx", "-1a", "-2b", "--refine-peaks", expect="requires run or batch")
+    run("run", "-xidx", "-Uone", "--refine-peaks", expect="paired-end")
+    run("run", "-xidx", "-1a", "-2b", "--refine-peaks=bad", expect="--refine-peaks=all")
+    run("run", "-xidx", "-1a", "-2b", "--local", "--refine-peaks", expect="end-to-end")
+    run("run", "-xidx", "-1a", "-2b", "-Sout.sam", "--refine-peaks", expect="--emit-cgf")
+    run("run", "-xidx", "-1-", "-2b", "--refine-peaks",
+        expect="regular FASTQ" if "--htslib" in sys.argv else "HTSlib")
     run("bowtie2", "-xidx", "-Uone", "-Sout.sam", "--emit-bam", "out.bam", expect="one SAM")
     if "--htslib" in sys.argv:
         run("bowtie2", "-xidx", "-Uone", "--no-sq", "--emit-bam", "out.bam", expect="requires the reference")

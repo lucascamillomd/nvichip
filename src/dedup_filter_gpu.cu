@@ -192,12 +192,18 @@ void dedup_and_filter_gpu(
     std::vector<AlignedFragment>& calling_fragments,
     FilterStats& stats,
     bool copy_back,
-    const std::vector<uint32_t>* duplicate_scores, FragmentStore* device, DeviceLibrary* resident
+    const std::vector<uint32_t>* duplicate_scores, FragmentStore* device, DeviceLibrary* resident,
+    InputPairs* original
 ) {
     auto t0 = std::chrono::steady_clock::now();
     stats = FilterStats{};
     calling_fragments.clear();
     if (resident) resident->count = 0;
+    if (original) {
+        if (!device || !paired) throw std::invalid_argument("Input pair snapshot requires a paired device library");
+        original->rows.clear();
+        original->quality.clear();
+    }
 
     if (all_fragments.size() > INT32_MAX) throw std::runtime_error("Too many fragments for CUB sort");
     if (device && (copy_back || duplicate_scores || !all_fragments.empty()))
@@ -247,6 +253,11 @@ void dedup_and_filter_gpu(
     if (duplicate_scores && duplicate_scores->size() != n)
         throw std::invalid_argument("Duplicate score count must match fragment count");
     if (duplicate_scores) d_idx_out.upload(duplicate_scores->data(), n);
+    if (original) {
+        original->quality.resize(n);
+        cuda_check(cudaMemcpy(original->quality.data(), d_idx_out, size_t(n) * sizeof(uint32_t),
+                              cudaMemcpyDeviceToHost), "copy original pair quality");
+    }
     build_score_key_kernel<<<grid, TPB>>>(d_frags, n, paired, (duplicate_scores || device) ? d_idx_out.get() : nullptr,
                                          d_key_in, d_idx_in);
     cuda_check(cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes, d_key_in.get(), d_key_out.get(), d_idx_in.get(), d_idx_out.get(), n, 0, paired ? 48 : 17), "sort score");
@@ -254,6 +265,11 @@ void dedup_and_filter_gpu(
     build_dup_key_kernel<<<grid, TPB>>>(d_frags, d_idx_out, n, paired, d_key_in);
     cuda_check(cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes, d_key_in.get(), d_key_out.get(), d_idx_out.get(), d_idx_in.get(), n, 0, coord_bits), "sort dup key");
     mark_duplicates_kernel<<<grid, TPB>>>(d_frags, d_idx_in, d_key_out, n, paired);
+    if (original) {
+        original->rows.resize(n);
+        cuda_check(cudaMemcpy(original->rows.data(), d_frags, size_t(n) * sizeof(AlignedFragment),
+                              cudaMemcpyDeviceToHost), "copy original pair placements");
+    }
 
     // Step 2: Coordinate sort all fragments (tid, start)
     build_coord_key_kernel<<<grid, TPB>>>(d_frags, n, d_key_in, d_idx_in);

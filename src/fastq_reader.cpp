@@ -118,6 +118,7 @@ struct FastqReader::Impl {
     std::vector<std::string> paths;
     size_t file_idx = 0;
     size_t record_no = 0;
+    uint64_t replay_position = 0;
     bool keep_raw;
     ReadOptions options;
     std::vector<ReadBatch> decoded;
@@ -389,6 +390,35 @@ FastqReader::FastqReader(const std::vector<std::string>& paths, int32_t mp_max, 
 FastqReader::~FastqReader() = default;
 
 bool FastqReader::eof() const { return !impl_->file; }
+
+std::vector<std::string> FastqReader::copy_selected(std::span<const uint32_t> ordinals, FILE* output) {
+    std::vector<std::string> names;
+    names.reserve(ordinals.size());
+    for (uint32_t id : ordinals) {
+        const uint64_t target = impl_->options.skip + id;
+        if (target < impl_->replay_position || id >= impl_->options.upto)
+            throw std::runtime_error("Invalid FASTQ replay order or range");
+        Record r;
+        while (impl_->replay_position <= target) {
+            if (!impl_->next_record(r)) throw std::runtime_error("FASTQ ended during paired peak refinement");
+            ++impl_->record_no;
+            ++impl_->replay_position;
+        }
+        if (!r.header.starts_with('@') || !r.separator.starts_with('+') || r.seq.size() != r.qual.size())
+            throw std::runtime_error("FASTQ changed during paired peak refinement");
+        // Bowtie2 uses the full name, including the comment, to break ties.
+        // Pass the original untrimmed reads and apply trim options just once.
+        for (auto line : {r.header, r.seq, r.separator, r.qual}) {
+            if (std::fwrite(line.data(), 1, line.size(), output) != line.size() || std::fputc('\n', output) == EOF)
+                throw std::runtime_error("Cannot buffer selected FASTQ records");
+        }
+        auto name = read_name(r.header);
+        if (name.ends_with("/1") || name.ends_with("/2")) name.remove_suffix(2);
+        names.emplace_back(name);
+    }
+    if (std::fflush(output)) throw std::runtime_error("Cannot flush selected FASTQ records");
+    return names;
+}
 
 uint32_t FastqReader::next_batch(ReadBatch& batch, uint32_t max_reads) {
     batch.clear();

@@ -57,6 +57,26 @@ Base-pair Jaccard divides the intersection of covered bases by their union. The 
 
 The paired run retained 6,061,418 GPU fragments and 6,040,567 CPU fragments. Every reference peak overlapped a GPU peak. Sixteen had different boundaries. This library yielded just 31 peaks, so a few bases can shift the score. Compared with `7fbed24`, the new mate search changed five paired intervals. Jaccard fell from 98.47% to 98.38%. The single-end file stayed identical.
 
+### Paired-end refinement
+
+On the same 9,442,493 pairs from SRR6267315, we tested [optional Bowtie2 refinement](docs/usage.md#refine-paired-end-peaks). The GPU selected regions from its own preliminary calls. The reference peak file was used only for evaluation. All three modes produced 31 peaks with a one-to-one overlap against the reference, so we could measure the absolute difference at each of 62 endpoints.
+
+| Mode | Pairs rechecked | Both ends exact | Starts exact | Ends exact | Within 1 bp | Mean difference | Largest difference |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GPU only | 0 | 15/31 | 16/31 | 20/31 | 43/62 | 3.06 bp | 36 bp |
+| `--refine-peaks` | 34,101 | 25/31 | 27/31 | 25/31 | 56/62 | 0.48 bp | 12 bp |
+| `--refine-peaks=all` | 999,702 | 27/31 | 27/31 | 29/31 | 58/62 | 0.26 bp | 6 bp |
+
+| Mode | Filtered pairs | Shared bases | Union bases | Jaccard | Wall time | CPU workflow / wall time |
+|---|---:|---:|---:|---:|---:|---:|
+| GPU only | 6,061,418 | 11,552 | 11,742 | 98.38% | 12.91 s | 106.7× |
+| `--refine-peaks` | 6,061,325 | 11,668 | 11,698 | 99.74% | 20.09 s | 68.6× |
+| `--refine-peaks=all` | 6,061,342 | 11,683 | 11,699 | 99.86% | 213.94 s | 6.4× |
+
+We timed this comparison in a separate session on the same Core i9-14900KF and RTX 4090 with `--very-sensitive -p 14 --peaks-only`. The first two rows are medians of [four runs each](docs/refinement-runs.csv), reversing order each round. GPU load before launch ranged from 68% to 97%. Each mode produced identical peak files each time. The last row is one run with 71% starting load. Ratios use the same recorded 1,377.703 s CPU workflow as above, including its additional outputs.
+
+Bowtie2 2.5.5 realigned the selected pairs against the full index. The 10 kb local background window extended the search 5 kb on either side of each preliminary peak. Rechecking just 0.36% of pairs added 7.18 s to the median time. The cost can grow substantially on libraries with more peaks. Four intervals still differed even after rechecking all nearby pairs. Reads unmapped or placed elsewhere on the first pass are outside this search. These 31 peaks are a development example, too few to estimate agreement on new libraries.
+
 ### Paired alignment before filtering
 
 We ran Bowtie2 2.5.5 and both nvichip builds on the same 200,000 GRCm39 read pairs. We used `--very-sensitive --no-mixed --no-discordant --reorder -X 500`. Both mates must map as a proper pair with MAPQ at least 30 to pass. We matched primary records by read name and input order before duplicate removal.
@@ -74,6 +94,8 @@ The two tools agreed on the filter decision for 99.52% of the 200,000 pairs, up 
 ### Paired fragments after filtering
 
 On a separate subset of 1,430,832 pairs from SRR6267315, we used `--sensitive` and compared filtered fragments because the subset yielded only one peak. Fragment Jaccard rose from 99.08% to 99.16%. The reviewed build and the Bowtie2 workflow shared 810,239 of 817,108 distinct fragments. The [fragment comparison](tests/compare_fragments.py) uses contig, start, footprint and first-read strand. It ignores read names and duplicate multiplicity.
+
+Selective refinement rechecked 168 pairs on this subset. The single peak's end moved 30 bp to match the reference exactly. The number of shared fragments rose to 810,241, leaving fragment Jaccard at 99.16% after rounding.
 
 ### Earlier measurements
 
@@ -111,7 +133,7 @@ We also compared `macs3 callpeak` against MACS3 3.0.4 on 60 synthetic BED and BE
 
 ## Run the checks
 
-The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. Run them in the repository with Python 3.
+The regression tests use synthetic inputs. The alignment test needs `bowtie2-build`. Its refinement cases also need HTSlib and `bowtie2` on `PATH`. Run them in the repository with Python 3.
 
 ```bash
 make test-host
@@ -125,8 +147,11 @@ To compare your own libraries, match the reference index, contigs, duplicate pol
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -U reads.fq.gz \
   --calling-contigs contigs.txt -g 2654605484 --mask mask.bed.gz --peaks-only -o single
 /usr/bin/time -f '%e' ./build/nvichip run -x genome -1 r1.fq.gz -2 r2.fq.gz \
-  --very-sensitive --calling-contigs contigs.txt -g 2654605484 --peaks-only -o paired
+  --very-sensitive -p 14 --calling-contigs contigs.txt -g 2654605484 --peaks-only -o paired
 python3 tests/compare_peaks.py paired/peaks.narrowPeak reference/peaks.narrowPeak
+/usr/bin/time -f '%e' ./build/nvichip run -x genome -1 r1.fq.gz -2 r2.fq.gz \
+  --very-sensitive -p 14 --calling-contigs contigs.txt -g 2654605484 --peaks-only --refine-peaks -o refined
+python3 tests/compare_peaks.py refined/peaks.narrowPeak reference/peaks.narrowPeak
 python3 tests/bench_revisions.py --baseline /path/to/previous/nvichip --repeats 4 \
   run -x genome -1 r1.fq.gz -2 r2.fq.gz --very-sensitive --peaks-only
 ```

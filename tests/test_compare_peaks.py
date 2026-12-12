@@ -34,6 +34,14 @@ class PeakComparisonTest(unittest.TestCase):
         self.assertIsNone(reference_only["peak_precision_vs_ref"])
         self.assertEqual(reference_only["peak_recall_vs_ref"], 0)
 
+    def test_boundaries_by_contig_and_side(self):
+        candidate = [("a", 3, 10), ("a", 3, 10), ("a", 20, 27), ("b", 4, 9)]
+        reference = [("a", 3, 11), ("a", 19, 27), ("a", 4, 9), ("a", 10, 17)]
+        result = interval_jaccard_and_overlap(candidate, reference)
+        self.assertEqual(result["exact_intervals"], 0)
+        self.assertEqual(result["exact_starts"], 1)
+        self.assertEqual(result["exact_ends"], 1)
+
     def test_gzip_and_invalid_coordinates(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calls.broadPeak.gz"
