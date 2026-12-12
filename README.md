@@ -42,13 +42,12 @@ Run `nvichip --help` for supported options. The [command guide](docs/usage.md) c
 
 ## Performance
 
-We timed Bowtie2, samtools and MACS3 on a Core i9-14900KF and `nvichip run --peaks-only` on a shared RTX 4090. Both workflows started with the same trimmed, compressed mouse FASTQ.
+We tested two mouse libraries on Ubuntu 22.04 under WSL 2. The workstation had an **Intel Core i9-14900KF** with 24 cores and 32 threads, **64 GiB of RAM** and an **NVIDIA GeForce RTX 4090** with 24 GB of VRAM.
 
-| Input | CPU | nvichip | Speedup | Peak Jaccard |
-|---|---:|---:|---:|---:|
-| 29.29 million single-end reads | 503.81 s | 5.96 s | 85× | 99.79% |
-| 9.44 million read pairs | 1,377.70 s | 19.67 s | 70× | 98.38% |
+Both workflows started with the same trimmed, gzipped FASTQ files. Each speedup compares one recorded Bowtie2, samtools and MACS3 run with the median of four `nvichip run --peaks-only` runs. The CPU workflow also wrote alignments and quality reports. The shared GPU was at 93% to 100% utilization just before launch.
 
-GPU times are medians of four runs. GPU utilization ranged from 93% to 100% just before launch. The CPU workflow also wrote intermediate files and quality reports.
+![Time to peaks and peak agreement. Single-end reads took 5.96 s with nvichip and 503.81 s on the CPU, an 84.6× speedup with 99.79% base-pair Jaccard. Paired-end reads took 19.67 s and 1,377.70 s, a 70.1× speedup with 98.38% Jaccard. Exact boundaries matched 97.35% and 48.39% of reference peaks, respectively.](docs/performance.svg)
 
-Peak Jaccard is the fraction of bases in either peak set covered by both. We used both libraries during development. All 31 paired-end reference peaks overlapped a GPU peak. Fifteen matched both boundaries. See the [benchmarks](BENCHMARKS.md) for raw times, settings and alignment checks.
+Base-pair Jaccard is the fraction of bases in either peak set covered by both. Exact matches require the same contig, start and end. All 31 paired-end reference peaks overlapped an nvichip peak. Fifteen matched both boundaries.
+
+We used both libraries during development. See the [benchmark methods and results](BENCHMARKS.md) and [individual timings](docs/benchmark-runs.csv).
