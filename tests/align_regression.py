@@ -23,13 +23,13 @@ def rc(sequence):
     return sequence.translate(str.maketrans("ACGT", "TGCA"))[::-1]
 
 
-def fastq(path, records):
+def fastq(path, records, quality="I"):
     with path.open("w") as stream:
         for name, sequence in records:
-            stream.write(f"@{name}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+            stream.write(f"@{name}\n{sequence}\n+\n{quality * len(sequence)}\n")
 
 
-def build_index(work, docker_image):
+def build_index(work, docker_image, *options):
     command = []
     if docker_image:
         command = [
@@ -37,7 +37,7 @@ def build_index(work, docker_image):
             "-u", f"{os.getuid()}:{os.getgid()}", "-v", f"{work}:/test",
             "-w", "/test", docker_image,
         ]
-    subprocess.run(command + ["bowtie2-build", "-q", "ref.fa", "ref"], cwd=work, check=True)
+    subprocess.run(command + ["bowtie2-build", "-q", *options, "ref.fa", "ref"], cwd=work, check=True)
 
 
 def read_pairs(path):
@@ -198,6 +198,68 @@ def test_repetitive_anchors(binary, docker_image, work):
             sampled_hits += 1
         assert mq == expected_mq and positions in allowed, (i, mq, positions)
     assert sampled_hits > 0
+
+
+def test_index_boundaries(binary, docker_image, work):
+    # Including the end marker the BWT fills exactly three 192-symbol sides.
+    # Exercise the original lookup table as well as the expanded 12-mer table.
+    seq = "".join(random.Random(72).choices("ACGT", k=3 * 192 - 1))
+    (work / "ref.fa").write_text(f">tiny\n{seq}\n")
+    reads = [(f"{i}_{strand}", read) for i in range(len(seq) - 49)
+             for strand, read in enumerate((seq[i:i+50], rc(seq[i:i+50])))]
+    fastq(work / "tiles.fq", reads)
+    for width in (8, 10):
+        build_index(work, docker_image, "--ftabchars", str(width))
+        subprocess.run([binary, "bowtie2", "-xref", "-Utiles.fq", "-S", "tiles.sam"], cwd=work, check=True)
+        rows = read_sam(work / "tiles.sam")
+        assert len(rows) == len(reads)
+        for name, _ in reads:
+            offset, strand = map(int, name.split("_"))
+            flag, chrom, pos, _, score, cigar = rows[name]
+            assert (flag, chrom, pos, score, cigar) == (strand * 16, "tiny", offset, 0, "50M")
+
+
+def test_pair_confidence(binary, docker_image, work):
+    rng = random.Random(27)
+    ref = rng.choices("ACGT", k=12000)
+
+    def changed(seq, *sites):
+        return "".join("CGTA"["ACGT".index(c)] if i in sites else c for i, c in enumerate(seq))
+
+    def place(start, left, right):
+        ref[start:start+50] = left
+        ref[start+150:start+200] = right
+
+    # Depending on mate order, a two-mismatch decoy can be visited before
+    # the closer one. Both orders should recognize the near-perfect copy.
+    a, b = ("".join(rng.choices("ACGT", k=50)) for _ in range(2))
+    place(500, a, b)
+    place(1500, a, changed(b, 21, 28))
+    place(2500, changed(a, 24), b)
+    reads = [(a, rc(b)), (rc(b), a)]
+
+    # One low-quality mismatch at the primary, five on each competing mate.
+    # Two ambiguous bases must not be treated as a single substitution.
+    a, b = ("".join(rng.choices("ACGT", k=50)) for _ in range(2))
+    place(3500, changed(a, 24), b)
+    weak = (5, 12, 37, 43, 46)
+    place(4500, changed(a, *weak), changed(b, *weak))
+    reads.extend([(a, rc(b)), (rc(b), a), (a[:23] + "NN" + a[25:], rc(b))])
+    (work / "ref.fa").write_text(">chr\n" + "".join(ref) + "\n")
+    build_index(work, docker_image)
+    for i in (0, 1):
+        fastq(work / f"r{i}.fq", ((f"pair{j}", pair[i]) for j, pair in enumerate(reads)), quality="8")
+
+    def align(*options):
+        subprocess.run([binary, "bowtie2", "-xref", "-1r0.fq", "-2r1.fq", "--very-sensitive",
+                        "--reorder", *options, "-S", "out.sam"], cwd=work, check=True)
+        return list(primary_pairs(work / "out.sam"))
+
+    default = align()
+    explicit = align("--score-min", "L,-0.6,-0.6")
+    assert [r[1] for r in default] == [6, 6, 36, 36, 22]
+    assert [r[1] for r in explicit] == [30, 6, 25, 25, 22]
+    assert [r[2:] for r in default] == [r[2:] for r in explicit]
 
 
 def test_align(binary, docker_image, work):
@@ -562,7 +624,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nvichip-align-") as directory:
         test_align(args.binary.resolve(), args.docker_image, Path(directory))
-        repeat_work = Path(directory) / "repeats"
-        repeat_work.mkdir()
-        test_repetitive_anchors(args.binary.resolve(), args.docker_image, repeat_work)
+        for test in (test_repetitive_anchors, test_index_boundaries, test_pair_confidence):
+            work = Path(directory) / test.__name__
+            work.mkdir()
+            test(args.binary.resolve(), args.docker_image, work)
     print("PASS: single-end, local, paired-end and dovetail alignment regressions")

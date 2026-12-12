@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="673" viewBox="0 0 940 673"
      role="img" aria-labelledby="title description">
   <title id="title">Time from trimmed FASTQ to peaks and QC, and agreement with Bowtie2 and MACS3</title>
-  <desc id="description">Median times with QC were 4.70 seconds for single reads and 13.05 seconds for pairs. Among 31 paired-end peaks, 15 intervals and 26 summits matched by default. After Bowtie2 refinement 27 intervals and 29 summits matched.</desc>
+  <desc id="description">Median times with QC were 3.70 seconds for single reads and 5.92 seconds for pairs. Among 31 paired-end peaks, 14 intervals and 24 summits matched by default. After Bowtie2 refinement 27 intervals and 29 summits matched.</desc>
   <style>
     text { font: 16px system-ui, sans-serif; font-variant-numeric: tabular-nums; fill: #172b43 }
     .paper { fill: #f7f9fc }
@@ -48,15 +48,15 @@
   <g transform="translate(0 106)">
     <text class="bold" x="24" y="-8">Single-end</text>
     <text class="muted" x="24" y="14">29.29M reads</text>
-    <path class="link" d="M247.49 0H442.72"/>
-    <circle class="teal" cx="247.49" cy="0" r="8"/>
+    <path class="link" d="M237.54 0H442.72"/>
+    <circle class="teal" cx="237.54" cy="0" r="8"/>
     <path class="cpu" d="M442.72 -10l10 10-10 10-10-10z"/>
     <g class="times" text-anchor="middle">
-      <text class="bold teal" x="247.49" y="-17">4.70 s</text>
+      <text class="bold teal" x="237.54" y="-17">3.70 s</text>
       <text class="bold cpu" x="442.72" y="-17">507.49 s</text>
     </g>
     <g text-anchor="end">
-      <text class="bold teal" x="658" y="2">108.1×</text>
+      <text class="bold teal" x="658" y="2">137.2×</text>
       <text class="bold" x="769" y="2">99.79%</text>
       <text class="bold" x="915" y="2">97.35%</text>
     </g>
@@ -64,17 +64,17 @@
   <g transform="translate(0 173)">
     <text class="bold" x="24" y="-8">Paired-end</text>
     <text class="muted" x="24" y="14">9.44M pairs</text>
-    <path class="link" d="M290.09 0H484.99"/>
-    <circle class="teal" cx="290.09" cy="0" r="8"/>
+    <path class="link" d="M257.14 0H484.99"/>
+    <circle class="teal" cx="257.14" cy="0" r="8"/>
     <path class="cpu" d="M484.99 -10l10 10-10 10-10-10z"/>
     <g class="times" text-anchor="middle">
-      <text class="bold teal" x="290.09" y="-17">13.05 s</text>
+      <text class="bold teal" x="257.14" y="-17">5.92 s</text>
       <text class="bold cpu" x="484.99" y="-17">1,398.75 s</text>
     </g>
     <g text-anchor="end">
-      <text class="bold teal" x="658" y="2">107.2×</text>
-      <text class="bold" x="769" y="2">98.39%</text>
-      <text class="bold" x="915" y="2">48.39%</text>
+      <text class="bold teal" x="658" y="2">236.3×</text>
+      <text class="bold" x="769" y="2">98.05%</text>
+      <text class="bold" x="915" y="2">45.16%</text>
     </g>
   </g>
   <g text-anchor="middle">
@@ -105,14 +105,14 @@
   <text class="bold" x="24" y="500">Summit</text>
   <g transform="translate(0 390)">
     <text x="24" y="6" class="bold">Default</text>
-    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM501 -13h8v26h-8z"/>
-    <path class="near" d="M281 -13h8v26h-8zM421 -13h8v26h-8z"/>
-    <path class="far" d="M231 -13h8v26h-8zM371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM411 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8zM511 -13h8v26h-8z"/>
+    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM501 -13h8v26h-8z"/>
+    <path class="near" d="M421 -13h8v26h-8zM481 -13h8v26h-8z"/>
+    <path class="far" d="M231 -13h8v26h-8zM281 -13h8v26h-8zM311 -13h8v26h-8zM371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM411 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM491 -13h8v26h-8zM511 -13h8v26h-8z"/>
     <g text-anchor="end">
-      <text x="650" y="-1" class="bold">48.39%</text>
-      <text x="650" y="18" class="muted">15/31</text>
-      <text x="790" y="6" class="bold">3.05 bp</text>
-      <text x="915" y="6" class="bold">36 bp</text>
+      <text x="650" y="-1" class="bold">45.16%</text>
+      <text x="650" y="18" class="muted">14/31</text>
+      <text x="790" y="6" class="bold">3.69 bp</text>
+      <text x="915" y="6" class="bold">43 bp</text>
     </g>
   </g>
   <g transform="translate(0 444)">
@@ -129,13 +129,13 @@
   </g>
   <g transform="translate(0 531)">
     <text x="24" y="6" class="bold">Default</text>
-    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM281 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM411 -13h8v26h-8zM421 -13h8v26h-8zM431 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM491 -13h8v26h-8zM501 -13h8v26h-8zM511 -13h8v26h-8z"/>
+    <path class="match" d="M211 -13h8v26h-8zM221 -13h8v26h-8zM231 -13h8v26h-8zM241 -13h8v26h-8zM251 -13h8v26h-8zM261 -13h8v26h-8zM271 -13h8v26h-8zM281 -13h8v26h-8zM291 -13h8v26h-8zM301 -13h8v26h-8zM311 -13h8v26h-8zM321 -13h8v26h-8zM331 -13h8v26h-8zM341 -13h8v26h-8zM351 -13h8v26h-8zM361 -13h8v26h-8zM411 -13h8v26h-8zM421 -13h8v26h-8zM441 -13h8v26h-8zM451 -13h8v26h-8zM461 -13h8v26h-8zM471 -13h8v26h-8zM501 -13h8v26h-8zM511 -13h8v26h-8z"/>
     <path class="near" d=""/>
-    <path class="far" d="M371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM481 -13h8v26h-8z"/>
+    <path class="far" d="M371 -13h8v26h-8zM381 -13h8v26h-8zM391 -13h8v26h-8zM401 -13h8v26h-8zM431 -13h8v26h-8zM481 -13h8v26h-8zM491 -13h8v26h-8z"/>
     <g text-anchor="end">
-      <text x="650" y="-1" class="bold">83.87%</text>
-      <text x="650" y="18" class="muted">26/31</text>
-      <text x="790" y="6" class="bold">28.68 bp</text>
+      <text x="650" y="-1" class="bold">77.42%</text>
+      <text x="650" y="18" class="muted">24/31</text>
+      <text x="790" y="6" class="bold">30.55 bp</text>
       <text x="915" y="6" class="bold">475 bp</text>
     </g>
   </g>

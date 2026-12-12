@@ -56,7 +56,9 @@ The GPU searches at most 16 seeds per strand. With `-N 1`, a missing exact seed 
 
 In end-to-end mode, if only one mate has too many exact hits to list, nvichip first checks the other mate’s perfect matches for competing pairs. If both lists exceed the search budget, nvichip assigns MAPQ 1 to any perfect pair it finds. Such pairs fail the default MAPQ 30 filter.
 
-The [paired search in Bowtie2](https://github.com/BenLangmead/bowtie2/blob/v2.5.5/aligner_sw_driver.cpp#L2428-L2454) informed the threshold for competing alignments. Search order, tie breaking, gap placement and mapping quality can differ. Under default scoring, an identical substitution in both overlapping mates can increase mapping quality if both mates score poorly at the competing placement. This leaves the alignment scores and mismatch tags intact. Check the [agreement results](../BENCHMARKS.md) before choosing a mapping quality threshold.
+The [paired search in Bowtie2](https://github.com/BenLangmead/bowtie2/blob/v2.5.5/aligner_sw_driver.cpp#L2428-L2454) informed the threshold for competing alignments. Search order, tie breaking, gap placement and mapping quality can differ.
+
+With default end-to-end scoring, nvichip keeps competitors within four score points of a perfect pair when it calculates MAPQ. This reduces confidence in nearly identical copies. A single mismatch below Phred 30 can increase MAPQ relative to Bowtie2's scoring rule when both mates independently support the same placement and both score poorly at the alternative. Specifying `--score-min` bypasses these two adjustments. Overlapping mates that share a substitution can also support higher MAPQ. These checks preserve the alignment scores and mismatch tags. See the [known-origin tests](../BENCHMARKS.md#alignment-against-known-origins) for results at MAPQ 30.
 
 ## Filter and call peaks
 

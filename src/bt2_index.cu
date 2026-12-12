@@ -1,4 +1,5 @@
 #include "nvichip/bt2_index.hpp"
+#include "nvichip/bwt.cuh"
 
 #include "nvichip/cuda_support.cuh"
 #include <algorithm>
@@ -67,40 +68,33 @@ void read_exact(std::ifstream& f, T* dst, size_t count, const std::string& path)
     }
 }
 
-__device__ __forceinline__ uint32_t bt2_rank1_build(
-    const uint32_t* __restrict__ ebwt,
-    const uint32_t* __restrict__ fchr,
-    uint32_t z_off,
-    uint32_t row,
-    uint32_t c
-) {
-    const uint32_t side = row / 192u;
-    const uint32_t off  = row - side * 192u;
-    const uint32_t* s = ebwt + static_cast<uint64_t>(side) * 16ull;
-    uint32_t acc = s[12u + c] + fchr[c];
-    if (c == 0u && (z_off / 192u) == side && z_off < row) {
-        acc -= 1u;
+// Compact the even bits of a packed 16-base word into the low half.
+__device__ __forceinline__ uint32_t even_bits(uint32_t x) {
+    x &= 0x55555555u;
+    x = (x | (x >> 1)) & 0x33333333u;
+    x = (x | (x >> 2)) & 0x0f0f0f0fu;
+    x = (x | (x >> 4)) & 0x00ff00ffu;
+    return (x | (x >> 8)) & 0xffffu;
+}
+
+// Convert the uploaded index in place. Each thread owns eight bytes.
+__global__ void prepare_bwt_kernel(uint2* data, uint32_t sides, uint4 fchr) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 8 * sides) return;
+    const uint2 raw = data[i];
+    if ((i & 7u) < 6u) {
+        data[i] = make_uint2(even_bits(raw.x) | (even_bits(raw.y) << 16),
+                             even_bits(raw.x >> 1) | (even_bits(raw.y >> 1) << 16));
+    } else {
+        data[i] = make_uint2(raw.x + ((i & 1u) ? fchr.z : fchr.x),
+                             raw.y + ((i & 1u) ? fchr.w : fchr.y));
     }
-    const uint32_t mask_c = 0x55555555u * c;
-    const uint32_t nwords = (off + 15u) >> 4;
-    #pragma unroll 1
-    for (uint32_t j = 0; j < nwords; ++j) {
-        uint32_t v = ~(s[j] ^ mask_c);
-        uint32_t good = v & (v >> 1) & 0x55555555u;
-        uint32_t rem = off - (j << 4);
-        if (rem < 16u) {
-            good &= (1u << (rem << 1)) - 1u;
-        }
-        acc += __popc(good);
-    }
-    return acc;
 }
 
 // Expand Bowtie2's 10-mer ftab (4^10 entries) into a 12-mer LUT (4^12 = 16.77M entries)
 // in ~15 ms on RTX 4090. Key is MSB-first: k12 = (c0 << 22) | (c1 << 20) | k10.
 __global__ void build_12mer_lut_kernel(
     const uint32_t* __restrict__ ebwt,
-    uint32_t fchr0, uint32_t fchr1, uint32_t fchr2, uint32_t fchr3,
     uint32_t z_off,
     const uint32_t* __restrict__ ftab10_lo,
     const uint32_t* __restrict__ ftab10_hi,
@@ -111,7 +105,6 @@ __global__ void build_12mer_lut_kernel(
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= N12) return;
 
-    uint32_t fchr[4] = {fchr0, fchr1, fchr2, fchr3};
     uint32_t k10 = idx & ((1u << 20) - 1u);
     uint32_t c1  = (idx >> 20) & 3u;
     uint32_t c0  = (idx >> 22) & 3u;
@@ -119,11 +112,11 @@ __global__ void build_12mer_lut_kernel(
     uint32_t lo = ftab10_lo[k10];
     uint32_t hi = ftab10_hi[k10];
     if (lo < hi) {
-        lo = bt2_rank1_build(ebwt, fchr, z_off, lo, c1);
-        hi = bt2_rank1_build(ebwt, fchr, z_off, hi, c1);
+        lo = bwt_rank(ebwt, z_off, lo, c1);
+        hi = bwt_rank(ebwt, z_off, hi, c1);
         if (lo < hi) {
-            lo = bt2_rank1_build(ebwt, fchr, z_off, lo, c0);
-            hi = bt2_rank1_build(ebwt, fchr, z_off, hi, c0);
+            lo = bwt_rank(ebwt, z_off, lo, c0);
+            hi = bwt_rank(ebwt, z_off, hi, c0);
         }
     }
     kmer12_lo[idx] = lo;
@@ -322,6 +315,11 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
         cuda_check(cudaMemcpy(d_ebwt_ + num_sides * 16, last, sizeof(last), cudaMemcpyHostToDevice), "BWT sentinel");
     }
 
+    const uint32_t sides = static_cast<uint32_t>(num_sides + sentinel);
+    prepare_bwt_kernel<<<(8 * sides + 255) / 256, 256>>>(
+        reinterpret_cast<uint2*>(d_ebwt_), sides, make_uint4(fchr_[0], fchr_[1], fchr_[2], fchr_[3]));
+    cuda_check(cudaGetLastError(), "prepare_bwt_kernel");
+
     cuda_check(cudaMalloc(&d_segments_, segments_.size() * sizeof(RefSegment)), "malloc d_segments");
     cuda_check(cudaMemcpy(d_segments_, segments_.data(), segments_.size() * sizeof(RefSegment), cudaMemcpyHostToDevice), "memcpy d_segments");
 
@@ -347,7 +345,7 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 
         constexpr uint32_t TPB = 256;
         build_12mer_lut_kernel<<<(N12 + TPB - 1) / TPB, TPB>>>(
-            d_ebwt_, fchr_[0], fchr_[1], fchr_[2], fchr_[3], z_off_,
+            d_ebwt_, z_off_,
             d_f10_lo, d_f10_hi, d_kmer_lo_, d_kmer_hi_
         );
         cuda_check(cudaGetLastError(), "build_12mer_lut_kernel");
@@ -375,7 +373,6 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
     d_view_.contig_seg_beg = d_contig_seg_beg_;
     d_view_.contig_seg_end = d_contig_seg_end_;
     d_view_.contig_lengths = d_contig_lengths_;
-    for (int i = 0; i < 5; ++i) d_view_.fchr[i] = fchr_[i];
     d_view_.z_off = z_off_;
     d_view_.length = length_;
     d_view_.bwt_len = bwt_len_;

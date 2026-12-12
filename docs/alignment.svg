@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="409" viewBox="0 0 940 409"
+     role="img" aria-labelledby="title description">
+  <title id="title">Correct and incorrect paired alignments retained at MAPQ 30</title>
+  <desc id="description">For 300,000 long pairs nvichip retained 254,606 correct and 3 wrong, compared with Bowtie2's 252,284 correct and 0 wrong. For 300,000 short pairs nvichip retained 258,802 correct and 64 wrong, compared with 257,431 correct and 207 wrong for Bowtie2.</desc>
+  <style>
+    text { font: 16px system-ui, sans-serif; fill: #172b43; font-variant-numeric: tabular-nums }
+    .paper { fill: #f7f9fc }
+    .grid { stroke: #d6e0ea; fill: none }
+    .muted { fill: #50647a; font-size: 15px }
+    .title { font-size: 23px; font-weight: 700; letter-spacing: -.5px }
+    .bold { font-size: 17px; font-weight: 650 }
+    .nvichip, .nvichip text { fill: #007569; font-weight: 700 }
+    .bowtie2 { fill: #504bb4 }
+    .prior { fill: #708296 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #ecf2fa }
+      .paper { fill: #101b2a }
+      .grid { stroke: #324255 }
+      .muted { fill: #b6c6da }
+      .nvichip, .nvichip text { fill: #61e0c3 }
+      .bowtie2 { fill: #bdb6ff }
+      .prior { fill: #9caec3 }
+    }
+  </style>
+  <rect class="paper" width="940" height="409" rx="14"/>
+  <text class="title" x="24" y="39">Paired alignments at MAPQ ≥30</text>
+  <text class="muted" x="915" y="38" text-anchor="end">300,000 simulated pairs per read length</text>
+  <text class="bold" x="24" y="82">Reads</text>
+  <text class="bold" x="137" y="82">Aligner</text>
+  <text class="bold" x="281" y="82">Correct pairs retained</text>
+  <text class="bold" x="661" y="82">Incorrect pairs retained</text>
+  <path class="grid" d="M24 94H916M24 212H916M24 330H916M281 94V330M413 94V330M545 94V330M661 94V330M750 94V330M839 94V330"/>
+  <g text-anchor="middle">
+    <text x="281" y="354" class="muted">252,000</text>
+    <text x="413" y="354" class="muted">256,000</text>
+    <text x="545" y="354" class="muted">260,000</text>
+    <text x="661" y="354" class="muted">0</text>
+    <text x="750" y="354" class="muted">120</text>
+    <text x="839" y="354" class="muted">240</text>
+  </g>
+  <text class="bold" x="24" y="159">2×150 bp</text>
+  <g class="nvichip" transform="translate(0 119)">
+    <text x="137" y="6">nvichip</text>
+    <circle cx="367.00" cy="0" r="7"/>
+    <text x="632" y="6" text-anchor="end">254,606</text>
+    <rect x="661" y="-7" width="2.23" height="14" rx="2"/>
+    <text x="915" y="6" text-anchor="end">3</text>
+  </g>
+  <g class="prior" transform="translate(0 153)">
+    <text x="137" y="6">Previous</text>
+    <circle cx="316.77" cy="0" r="7"/>
+    <text x="632" y="6" text-anchor="end">253,084</text>
+    <rect x="661" y="-7" width="2.23" height="14" rx="2"/>
+    <text x="915" y="6" text-anchor="end">3</text>
+  </g>
+  <g class="bowtie2" transform="translate(0 187)">
+    <text x="137" y="6">Bowtie2</text>
+    <circle cx="290.37" cy="0" r="7"/>
+    <text x="632" y="6" text-anchor="end">252,284</text>
+    <rect x="661" y="-7" width="0.00" height="14" rx="2"/>
+    <text x="915" y="6" text-anchor="end">0</text>
+  </g>
+  <text class="bold" x="24" y="277">2×50 bp</text>
+  <g class="nvichip" transform="translate(0 237)">
+    <text x="137" y="6">nvichip</text>
+    <circle cx="505.47" cy="0" r="7"/>
+    <text x="632" y="6" text-anchor="end">258,802</text>
+    <rect x="661" y="-7" width="47.47" height="14" rx="2"/>
+    <text x="915" y="6" text-anchor="end">64</text>
+  </g>
+  <g class="prior" transform="translate(0 271)">
+    <text x="137" y="6">Previous</text>
+    <circle cx="516.95" cy="0" r="7"/>
+    <text x="632" y="6" text-anchor="end">259,150</text>
+    <rect x="661" y="-7" width="164.65" height="14" rx="2"/>
+    <text x="915" y="6" text-anchor="end">222</text>
+  </g>
+  <g class="bowtie2" transform="translate(0 305)">
+    <text x="137" y="6">Bowtie2</text>
+    <circle cx="460.22" cy="0" r="7"/>
+    <text x="632" y="6" text-anchor="end">257,431</text>
+    <rect x="661" y="-7" width="153.53" height="14" rx="2"/>
+    <text x="915" y="6" text-anchor="end">207</text>
+  </g>
+  <text class="muted" x="24" y="389">Both mates must match the source contig, position and strand. Previous refers to nvichip 4eddc26.</text>
+</svg>
