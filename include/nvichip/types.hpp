@@ -106,7 +106,7 @@ struct AlignConfig {
     bool profile = false;
     std::string rg_fields;
     char score_function = 0;
-    float score_intercept = 0, score_slope = 0;
+    double score_intercept = 0, score_slope = 0;
     uint32_t tie_seed = 0;
     std::string sam_path;
     std::string read_group_id = "RUN1";
@@ -193,6 +193,8 @@ struct PeakConfig {
     int32_t extsize = 0;           // 0 = auto (PE: BAMPE actual span; SE: SPP estimate; broad: 2000)
     int32_t shift = 0;             // MACS3 --shift 0
     int32_t tsize = 0;             // 0 = auto from reads (first 10 SE reads or mean PE span)
+    float template_mean_bp = 0;    // PE mean template as MACS3 parsed it, before --keep-dup (0 = calling library)
+    bool duplicates_limited = false; // PE: --keep-dup other than all recomputed the mean of the kept templates
     int32_t minlen = 0;            // 0 = auto (d)
     int32_t maxgap = 0;            // 0 = auto (tsize)
     int32_t slocal = 1000;

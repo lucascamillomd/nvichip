@@ -102,7 +102,7 @@ Filtering and duplicate selection
 Peak calling options
   --paired                  Treat .cgf/.npz input in `callpeaks` as paired-end
   -g, --gsize N|hs|mm|ce|dm         Effective genome size (default: auto ACGT bases on calling contigs)
-  -q, --qvalue <float>      FDR q-value cutoff (default: 0.01)
+  -q, --qvalue <float>      FDR cutoff (callpeak defaults to 0.05, run and callpeaks to 0.01)
   -p, --pvalue FLOAT        Use unadjusted p-values (short -p only for peak commands)
   --keep-dup all|auto|N     Limit identical tags or templates after pooling
   --fe-cutoff FLOAT         Minimum fold enrichment (default 1)
@@ -119,7 +119,7 @@ Peak calling options
   --extsize <int>           SE extension size (default: auto via GPU SPP; 2000 for broad)
   --frip-extsize <int>      SE fragment length for counts and FRiP (default: SPP for broad)
   --shift <int>             Read 5' shift (default: 0)
-  -s, --tsize <int>         Tag size override (default: auto)
+  -s, --tsize <int>         Tag size override (ignored for paired callpeak input)
   --min-length <int>        Minimum peak length override (default: d)
   --max-gap <int>           Maximum gap merge override (default: tsize)
   --mask <file.bed[.gz]>    Artefact/blacklist mask BED (removes overlapping peaks whole)
@@ -203,6 +203,7 @@ CliArgs parse_cli(int argc, char** argv) {
         a.subcmd = "callpeaks";
         a.name = "NA";
         a.keep_dup = 1;
+        a.peak.qvalue = 0.05;
         a.peak.broad_background = BroadBackground::Local;
         a.peak.broad_paired_spans = true;
         a.peak.broad_extension_bp = 200;
@@ -333,18 +334,18 @@ CliArgs parse_cli(int argc, char** argv) {
             const auto fields = split_csv(need(arg.c_str()));
             if (fields.size() != 3 || fields[0].size() != 1 || fields[0].find_first_of("CLSG") == std::string::npos)
                 throw std::runtime_error("Expected F,A,B for " + arg);
-            const float base = number<float>(fields[1], arg.c_str());
-            const float slope = number<float>(fields[2], arg.c_str());
+            const double base = number<double>(fields[1], arg.c_str());
+            const double slope = number<double>(fields[2], arg.c_str());
             if (!(std::abs(base) <= 10000 && std::abs(slope) <= 10000))
                 throw std::runtime_error("Invalid function coefficients for " + arg);
             if (arg == "-i") {
                 if (fields[0] != "S" || base < 0 || slope < 0 || base + slope <= 0)
                     throw std::runtime_error("Seed spacing requires -i S,A,B with nonnegative coefficients");
-                spacing = {base, slope};
+                spacing = {float(base), float(slope)};
             } else if (arg == "--n-ceil") {
                 a.align.n_function = fields[0][0];
-                a.align.n_intercept = base;
-                a.align.n_slope = slope;
+                a.align.n_intercept = float(base);
+                a.align.n_slope = float(slope);
             } else {
                 a.align.score_function = fields[0][0];
                 a.align.score_intercept = base;
@@ -521,10 +522,10 @@ CliArgs parse_cli(int argc, char** argv) {
         throw std::runtime_error("Use --ma 0 for end-to-end alignment and a positive --ma for local");
     if (a.align.score_function) {
         const auto& c = a.align;
-        for (float len : {1.f, 512.f}) {
-            const float x = c.score_function == 'C' ? 0 : c.score_function == 'S' ? std::sqrt(len) :
-                            c.score_function == 'G' ? std::log(len) : len;
-            const float score = c.score_intercept + c.score_slope * x;
+        for (double len : {1., 512.}) {
+            const double x = c.score_function == 'C' ? 0 : c.score_function == 'S' ? std::sqrt(len) :
+                             c.score_function == 'G' ? std::log(len) : len;
+            const double score = c.score_intercept + c.score_slope * x;
             if (std::abs(score) > 15000 || (mode == AlignMode::EndToEnd ? score > 0 : score < 0))
                 throw std::runtime_error("Invalid --score-min for alignment mode");
         }
@@ -535,7 +536,9 @@ CliArgs parse_cli(int argc, char** argv) {
     if (a.align.gbar < 1 || a.align.gbar > 512 || a.align.np_penalty < 0 || a.align.np_penalty > 63)
         throw std::runtime_error("Invalid --np or --gbar");
     if (a.align.threads < 1 || a.align.threads > 256) throw std::runtime_error("--threads must be between 1 and 256");
-    if (a.peak.slocal < 0 || a.peak.llocal < 0 || (a.peak.llocal && a.peak.slocal > a.peak.llocal))
+    // Without a control, MACS3 estimates background from --llocal alone.
+    const bool check_both = !a.macs || !a.control_files.empty();
+    if (a.peak.slocal < 0 || a.peak.llocal < 0 || (check_both && a.peak.llocal && a.peak.slocal > a.peak.llocal))
         throw std::runtime_error("Invalid --slocal/--llocal windows");
     if (a.align.sam_only && (a.filter.min_mapq != 30 || !a.filter.calling_contigs.empty() ||
                              a.filter.usable_cap != -1 || a.policy_set))

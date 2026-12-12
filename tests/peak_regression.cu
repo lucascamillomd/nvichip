@@ -95,6 +95,54 @@ void test_control_projection() {
             "use the local background at the lower median summit");
 }
 
+void test_paired_template_means() {
+    PeakConfig cfg;
+    cfg.minlen = 100;
+    cfg.slocal = cfg.llocal = 0;
+    const std::vector<ContigInfo> contigs{{"chr", 100000}};
+    std::vector<AlignedFragment> reads(100, tag(1000, 200)), control(40, tag(1320, 200));
+    PeakCallStats stats;
+    std::vector<Peak> peaks;
+    // A duplicate limit removed longer templates. Their mean of 300 bp was
+    // parsed first, while the kept templates average 200 bp.
+    cfg.template_mean_bp = 300;
+    cfg.duplicates_limited = true;
+    call_peaks_gpu(reads, &control, contigs, true, cfg, peaks, stats);
+    require(stats.d_used == 300 && stats.maxgap_used == 300,
+            "the parsed mean template sizes paired windows and gaps");
+    require(std::abs(stats.lambda_bg - 0.16) < 1e-12, "the kept mean template scales a paired control");
+    // Only a 300 bp window around the control end at 1320 reaches [1170,1200).
+    require(peaks.size() == 1 && peaks[0].start == 1000 && peaks[0].end == 1200 && peaks[0].summit_offset == 85,
+            "paired control windows span the parsed mean template");
+
+    // MACS3 holds means in single precision. Three templates of 2^24 + 1
+    // bases average 2^24 + 2 when divided in single precision and 2^24 after
+    // a duplicate limit, which divides in double precision first.
+    reads.assign(3, tag(1000, 16777217));
+    control.assign(2, tag(1000, 200));
+    cfg = PeakConfig{};
+    cfg.scale_to_large = true;
+    const std::vector<ContigInfo> genome{{"chr", 1 << 26}};
+    for (int limited = 0; limited < 2; ++limited) {
+        cfg.duplicates_limited = limited;
+        call_peaks_gpu(reads, &control, genome, true, cfg, peaks, stats);
+        require(stats.lambda_bg * (1 << 26) == (limited ? 67108864 : 67108872),
+                "paired control scaling follows the precision of the MACS3 mean");
+    }
+
+    // Templates average 199.875 bp. Weak regions link across four times that
+    // mean, 799 bp, and not across four times the truncated 199 bp.
+    cfg = PeakConfig{};
+    cfg.mark_class = MarkClass::Broad;
+    cfg.broad_paired_spans = true;
+    reads.assign(30, tag(1000, 200));
+    reads.insert(reads.end(), 10, tag(1000, 199));
+    reads.insert(reads.end(), 40, tag(1998, 200));
+    call_peaks_gpu(reads, nullptr, contigs, true, cfg, peaks, stats);
+    require(stats.maxgap_used == 199 && peaks.size() == 1 && peaks[0].start == 1000 && peaks[0].end == 2198,
+            "broad paired regions link across four times the mean template");
+}
+
 void test_shift_and_order() {
     PeakConfig cfg;
     cfg.extsize = 100;
@@ -140,6 +188,7 @@ int main() {
         test_broad_requires_a_strong_peak();
         test_large_coordinate_and_deep_pileup();
         test_control_projection();
+        test_paired_template_means();
         test_shift_and_order();
         test_invalid_controls();
     } catch (const std::exception& e) {

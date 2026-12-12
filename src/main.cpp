@@ -98,6 +98,12 @@ void call_and_write(CliArgs& a, const std::vector<ContigInfo>& contigs,
         overlap_length = a.frip_extsize ? a.frip_extsize : length;
     }
 
+    if (a.macs && control) {
+        const double length = paired ? a.peak.template_mean_bp
+                                     : broad ? a.peak.broad_extension_bp : a.peak.extsize;
+        if ((a.peak.slocal && a.peak.slocal < length) || (a.peak.llocal && a.peak.llocal < length))
+            throw std::runtime_error("Each nonzero background window (--slocal, --llocal) must be at least the fragment length");
+    }
     std::vector<Peak> called, kept, removed;
     call_peaks_gpu(treatment, control, contigs, paired, a.peak, called, stats, device_treat, device_ctrl);
     for (size_t i = 0; i < called.size(); ++i) called[i].source_ordinal = i + 1;
@@ -150,6 +156,16 @@ int run_callpeaks_subcmd(CliArgs& a) {
         if (!genome) for (const auto& c : contigs) genome += c.length;
         // Pinned MACS3 applies the treatment limit to both pooled tracks.
         a.keep_dup = automatic_duplicate_limit(treat.size(), genome);
+    }
+    if (a.macs && a.align.paired) a.peak.tsize = 0;
+    if (a.align.paired && !treat.empty() && (a.macs || a.keep_dup)) {
+        // MACS3 sizes paired windows from the mean template it parsed, before
+        // any duplicate limit. Its BEDPE parser divides in single precision.
+        int64_t bases = 0;
+        for (const auto& f : treat) bases += int64_t(f.span) + f.extra;
+        const bool bed = contigs.front().length == INT32_MAX;
+        a.peak.template_mean_bp = bed ? float(bases) / float(treat.size()) : float(double(bases) / treat.size());
+        a.peak.duplicates_limited = a.keep_dup != 0;
     }
     limit_duplicates(treat, a.align.paired, a.keep_dup);
     limit_duplicates(ctrl, a.align.paired, a.keep_dup);

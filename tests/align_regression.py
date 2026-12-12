@@ -94,6 +94,19 @@ def test_align(binary, docker_image, work):
     template = a[6700:6800]
     alternative = "".join(rc(c) if i in range(25, 80, 8) else c for i, c in enumerate(template))
     b = b[:14000] + alternative + b[14100:]
+    # Mate rescue cases on contig b. A second copy of one mate inside the pair
+    # window, a homopolymer that ends three bases short of another window, and
+    # fourteen exact decoys of a read whose true placement has three mismatches.
+    b = b[:6350] + b[6250:6300] + b[6400:]
+    b = b[:6599] + "C" + "A" * 150 + "CGTCGT" + b[6756:]
+    decoy = "".join(rc(c) if i in (14, 27, 40) else c for i, c in enumerate(b[7300:7350]))
+    b = b[:14150] + decoy * 14 + b[14850:]
+    # Better-scoring copies inside a long anchor can hide a valid placement
+    # on either side when the pair geometry excludes the internal copies.
+    repeat = b[100:150]
+    for offset in (9100, 9160, 9220, 9350, 8960):
+        copy = repeat if offset in (9100, 9160, 9220) else rc(repeat[0]) + repeat[1:]
+        b = b[:offset] + copy + b[offset + 50:]
     (work / "ref.fa").write_text(f">a\n{a}\n>b\n{b}\n")
     build_index(work, docker_image)
 
@@ -178,6 +191,15 @@ def test_align(binary, docker_image, work):
     strict = read_sam(work / "strict.sam")
     assert "central_n" in strict and "central_mismatch" not in strict
     assert not (work / "strict.sam").read_text().startswith("@")
+    # Bowtie2 evaluates an explicit --score-min in double precision, which
+    # puts the 24-base threshold at -14 instead of the default -15.
+    edge = a[11200:11224]
+    (work / "edge.fq").write_text(f"@edge\n{rc(edge[:3])[::-1]}{edge[3:]}\n+\nII+{'I' * 21}\n")
+    for options, mapped in (([], True), (["--score-min", "L,-0.6,-0.6"], False)):
+        subprocess.run([binary, "bowtie2", "-xref", "-Uedge.fq", "--very-sensitive", "--quiet",
+                        "-Sedge.sam", *options], cwd=work, check=True)
+        hit = read_sam(work / "edge.sam")["edge"]
+        assert hit == ((0, "a", 11200, hit[3], -15, "24M") if mapped else (4, "*", -1, 0, None, "*")), hit
 
     # Perfect 60bp core with mismatching tails on both sides.
     clipped = "".join(rc(x) for x in a[8995:9000]) + a[9000:9060] + "".join(rc(x) for x in a[9060:9064])
@@ -281,6 +303,47 @@ def test_align(binary, docker_image, work):
     assert rescued == {7500: (200, 40), 9500: (1850, 40)}, rescued
     stats = json.loads((work / "out/metrics.json").read_text())
     assert stats["alignment"]["mate_rescued"] == 2
+
+    # Bowtie2 aligns a mate inside the window of its partner and reports every
+    # distinct placement there. No seed finds the second mate of "copies" and
+    # both copies tie. The best alignment of "edge" starts before the window,
+    # where the next two offsets still score above the minimum. The decoys of
+    # "starved" would spend the whole anchor budget before the unique mate.
+    # The only alignment of "overlong" inside the window lies on the diagonal
+    # of a better gapped one that makes the fragment 501 bases long.
+    def broken(sequence):
+        return "".join(rc(c) if i in (14, 27, 40) else c for i, c in enumerate(sequence))
+
+    window = {
+        "copies": (b[6100:6150], rc(broken(b[6250:6300]))),
+        "edge": (rc(b[7153:7203]), "A" * 50),
+        "starved": (decoy, rc(b[7450:7500])),
+        "overlong": (rc(b[470:515] + b[516:521]), b[20:70]),
+    }
+    for i in range(2):
+        fastq(work / f"window{i}.fq", ((name, pair[i]) for name, pair in window.items()))
+    output = subprocess.run([binary, "bowtie2", "-x", "ref", "-1", "window0.fq", "-2", "window1.fq",
+                             "--no-mixed", "--no-discordant", "--reorder", "--quiet"],
+                            cwd=work, check=True, capture_output=True, text=True).stdout
+    found = {}
+    for row in (line.split("\t") for line in output.splitlines() if not line.startswith("@")):
+        score = next((int(tag[5:]) for tag in row[11:] if tag.startswith("AS:i:")), None)
+        found.setdefault(row[0], []).append((row[2], int(row[3]) - 1, int(row[4]), score))
+    assert found["copies"][0] == ("b", 6100, found["copies"][0][2], 0) and found["copies"][0][2] <= 1, found["copies"]
+    assert found["copies"][1][1] in (6250, 6350) and found["copies"][1][3] == -18, found["copies"]
+    assert found["edge"] == [("b", 7153, 6, 0), ("b", 6703, 6, -18)], found["edge"]
+    assert found["starved"] == [("b", 7300, 40, -18), ("b", 7450, 40, 0)], found["starved"]
+    assert found["overlong"] == [("*", -1, 0, None)] * 2, found["overlong"]
+
+    anchor = b[9090:9300]
+    fastq(work / "anchor.fq", [("right", anchor), ("left", rc(anchor))])
+    fastq(work / "mate.fq", [("right", rc(broken(repeat))), ("left", broken(repeat))])
+    for geometry in (["-I", "300"], ["--no-overlap"], ["--no-contain"]):
+        output = subprocess.check_output(
+            [binary, "bowtie2", "-xref", "-1anchor.fq", "-2mate.fq", "--dovetail",
+             "--quiet", *geometry], cwd=work, text=True)
+        mates = [row.split("\t") for row in output.splitlines() if not row.startswith("@")][1::2]
+        assert [(r[2], int(r[3]) - 1) for r in mates] == [("b", 9350), ("b", 8960)], (geometry, mates)
 
     # A batch reuses the index, but each row gets its own preset. Command line
     # overrides must take precedence in either order and survive both rows.

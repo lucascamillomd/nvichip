@@ -105,6 +105,21 @@ def check(binary, work):
         header, row = out.read_text().splitlines()
         assert header == 'track type=narrowPeak name="chip" description="chip" nextItemButton=on'
         assert row == expected, row
+    # The default duplicate limit drops 39 long templates. MACS3 still sizes
+    # control windows and the minimum length from the 268 bp mean it parsed.
+    (work / "long.bedpe").write_text(
+        "".join(f"chr1\t{100+2*i}\t{280+2*i}\n" for i in range(150)) + "chr1\t3000\t3600\n" * 40)
+    (work / "near.bedpe").write_text("".join(f"chr1\t{600+9*i}\t{780+9*i}\n" for i in range(30)))
+    run("macs3", "callpeak", "-tlong.bedpe", "-cnear.bedpe", "-g1e6", "-nchip", "-q.01", "--peaks-only", "-o", "kept")
+    row = (work / "kept/chip_peaks.narrowPeak").read_text()
+    assert row == "chr1\t130\t454\tchip_peak_1\t98\t.\t3.63002\t10.8416\t9.88213\t208\n", row
+    # MACS3 ignores --tsize on paired input and only uses the large window
+    # when no control is present. Its default q differs from the run preset.
+    run("callpeak", "-tlong.bedpe", "-g1e6", "-s25", "--llocal", "150", "-o", "paired-auto")
+    report = json.loads((work / "paired-auto/NA_metrics.json").read_text())["peaks"]
+    assert report["qvalue"] == .05 and report["tsize_used"] == report["maxgap_used"] == 268
+    for opts in (["--slocal", "268"], ["--slocal", "0", "--llocal", "100"]):
+        run("callpeak", "-tlong.bedpe", "-cnear.bedpe", "-g1e6", *opts, expect="background window")
     # Masking retains each original MACS3 peak ID, while source_row
     # indexes the retained intervals in the count table.
     (work / "two.bedpe").write_text("chr1\t100\t300\n" * 40 + "chr1\t10000\t10200\n" * 40)
@@ -223,6 +238,7 @@ def check(binary, work):
             "--frip-extsize", "40", "--broad", "-o", suffix)
         stats = json.loads((work / suffix / "metrics.json").read_text())["peaks"]
         assert stats["d_used"] == 100 and stats["frip"] == 1 and stats["called"] == 1
+        assert stats["qvalue"] == .01
         assert stats["overlap_extension_bp"] == 40
     assert peaks("npz") == peaks("cgf") and peaks("npz").startswith("a\t100\t300\t")
     run("callpeaks", "-t", "reads.cgf", "-c", "ctrl.cgf", "--extsize", "100", "-o", "ctrl")

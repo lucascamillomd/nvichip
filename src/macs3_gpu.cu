@@ -606,7 +606,7 @@ Peak make_broad(std::span<const PassingInterval> content, const Scores& scores) 
 }
 
 void merge_peaks(const Candidates& passing, uint64_t tested_bp,
-                 const PeakConfig& cfg, const PeakCallStats& stats,
+                 const PeakConfig& cfg, const PeakCallStats& stats, int64_t gap,
                  const std::vector<ContigInfo>& contigs, std::vector<Peak>& peaks) {
     if (passing.empty()) return;
     auto scores = adjust_scores(passing, tested_bp);
@@ -642,7 +642,6 @@ void merge_peaks(const Candidates& passing, uint64_t tested_bp,
             return !eligible[iv.tid] || iv.pscore < p_weak || iv.treat == 0;
         });
         intervals = intervals.first(last - intervals.begin());
-        const int64_t gap = int64_t(stats.maxgap_used) * (broad ? 4 : 1);
         for (size_t i = 0; i < intervals.size();) {
             size_t j = i + 1;
             while (j < intervals.size() && intervals[j].tid == intervals[i].tid &&
@@ -711,13 +710,19 @@ void call_peaks_gpu(
     stats.control_fragments = nc;
     stats.effective_genome_size = gsize;
 
-    const double mean_len = double(treatment.total_length) / nt;
-    const int d = pe_mode ? int(mean_len) : broad ? cfg.broad_extension_bp : (cfg.extsize > 0 ? cfg.extsize : 200);
+    // MACS3 keeps paired mean template lengths in single precision. The mean
+    // it parsed sizes the control windows, gaps and minimum lengths. The mean
+    // of the templates kept after --keep-dup scales the control, divided in
+    // single precision unless a duplicate limit recomputed it.
+    const double exact_len = double(treatment.total_length) / nt;
+    const double read_len = !pe_mode ? exact_len : cfg.template_mean_bp > 0 ? cfg.template_mean_bp : float(exact_len);
+    const double kept_len = cfg.duplicates_limited ? float(exact_len) : float(treatment.total_length) / float(nt);
+    const int d = pe_mode ? int(read_len) : broad ? cfg.broad_extension_bp : (cfg.extsize > 0 ? cfg.extsize : 200);
     if (d <= 0) throw std::invalid_argument("Peak extension must be positive");
     int tsize = cfg.tsize;
     if (tsize <= 0) {
         if (paired) {
-            tsize = int(mean_len);
+            tsize = int(read_len);
         } else {
             size_t count = std::min<size_t>(10, nt);
             tsize = int(treatment.first_lengths / count);
@@ -737,7 +742,7 @@ void call_peaks_gpu(
         }
     } else {
         const int64_t ctrl_tags = nc * (pe_mode ? 2 : 1);
-        const double control_bp = pe_mode ? std::floor(double(ctrl_tags) * mean_len) : double(ctrl_tags) * d;
+        const double control_bp = pe_mode ? std::floor(double(ctrl_tags) * kept_len) : double(ctrl_tags) * d;
         const double ratio = cfg.ratio == 1.0 ? treatment_bp / control_bp : cfg.ratio;
         bool scale_treatment = cfg.scale_to_large ? nt <= ctrl_tags : nt > ctrl_tags;
         if (scale_treatment) {
@@ -748,9 +753,9 @@ void call_peaks_gpu(
             const double scale = scale_treatment ? 1.0 : ratio;
             tracks.add_window(d, scale);
             if (cfg.slocal > d)
-                tracks.add_window(cfg.slocal, scale * (pe_mode ? mean_len : d) / cfg.slocal);
+                tracks.add_window(cfg.slocal, scale * (pe_mode ? read_len : d) / cfg.slocal);
             if (cfg.llocal > std::max(cfg.slocal, d))
-                tracks.add_window(cfg.llocal, scale * (pe_mode ? mean_len : d) / cfg.llocal);
+                tracks.add_window(cfg.llocal, scale * (pe_mode ? read_len : d) / cfg.llocal);
         }
     }
     tracks.baseline = float(stats.lambda_bg);
@@ -801,7 +806,12 @@ void call_peaks_gpu(
                       d_limits.get(), tracks, cutoff, score_table.get(), passing);
         first = next;
     }
-    merge_peaks(passing, tested_bp, cfg, stats, contigs, out_peaks);
+    // Level-2 regions link across four times the gap. MACS3 multiplies a
+    // paired mean template length before truncating it.
+    const int64_t gap = !broad ? stats.maxgap_used
+                      : pe_mode && cfg.maxgap <= 0 && cfg.tsize <= 0 ? int64_t(4 * read_len)
+                      : 4 * int64_t(stats.maxgap_used);
+    merge_peaks(passing, tested_bp, cfg, stats, gap, contigs, out_peaks);
     std::erase_if(out_peaks, [&](const Peak& p) { return p.fold_enrichment < cfg.fe_cutoff; });
     stats.peaks_called = stats.peaks_retained = out_peaks.size();
     stats.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

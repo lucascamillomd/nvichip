@@ -103,7 +103,7 @@ struct DeviceAlignParams {
     char n_function;
     float n_intercept, n_slope;
     char score_function;
-    float score_intercept, score_slope;
+    double score_intercept, score_slope;
     uint32_t first_read;        // library offset for batch-independent sampling
 };
 
@@ -127,7 +127,7 @@ struct alignas(16) ScoredCand {
     int16_t score;
     uint8_t rc;
     uint8_t valid;
-    uint16_t pad;
+    uint16_t sampled; // one of more seed hits or exact matches than the search budget kept
 };
 
 // Stage-1 exact result per read
@@ -154,6 +154,7 @@ struct RescueTask {
 
 struct RescueProbe {
     int32_t start, alternative, score;
+    int32_t other, other_score; // best ungapped placement at any other offset
 };
 
 struct RescueResult {
@@ -161,7 +162,9 @@ struct RescueResult {
     int16_t span;
     int16_t score;
     uint8_t valid;
-    uint8_t pad[3];
+    uint8_t other_valid; // a second ungapped placement of the mate competes with this pair
+    int16_t other_score;
+    int32_t other_start;
 };
 
 // ============================================================================
@@ -341,11 +344,13 @@ __device__ __forceinline__ void bt2_backward_search(
 __device__ __forceinline__ int32_t bt2_min_score(int32_t read_len, const DeviceAlignParams& p) {
     const int mode = p.mode;
     if (p.score_function) {
-        float x = float(read_len);
+        // Bowtie2 evaluates an explicit function in double precision, without
+        // a fused multiply, and truncates. L,-0.6,-0.6 gives -14 at 24 bases.
+        double x = read_len;
         if (p.score_function == 'C') x = 0;
-        else if (p.score_function == 'S') x = sqrtf(x);
-        else if (p.score_function == 'G') x = logf(fmaxf(1, x));
-        return int(p.score_intercept + p.score_slope * x);
+        else if (p.score_function == 'S') x = sqrt(x);
+        else if (p.score_function == 'G') x = log(fmax(1.0, x));
+        return int(__dadd_rn(p.score_intercept, __dmul_rn(p.score_slope, x)));
     }
     if (mode == 0) {
         // End-to-end default: L,-0.6,-0.6
@@ -1181,6 +1186,7 @@ __global__ void enumerate_candidates_kernel(
     int32_t cand_tid[MAX_CANDS_HARD];
     int32_t cand_pos[MAX_CANDS_HARD];
     uint8_t cand_rc[MAX_CANDS_HARD];
+    bool cand_sampled[MAX_CANDS_HARD];
     int32_t nc = 0;
 
     // Full-read matches are more informative than high-copy seeds.
@@ -1198,11 +1204,13 @@ __global__ void enumerate_candidates_kernel(
             if (sg.length - offset < lengths[r]) continue;
             cand_tid[nc] = sg.tid;
             cand_pos[nc] = sg.contig_off + offset;
+            cand_sampled[nc] = false;
             cand_rc[nc++] = rc;
         }
     } else if (er.tid >= 0) {
         cand_tid[nc] = er.tid;
         cand_pos[nc] = er.start;
+        cand_sampled[nc] = er.status == 3u;
         cand_rc[nc++] = er.rc;
     }
     const int first = nc;
@@ -1210,7 +1218,7 @@ __global__ void enumerate_candidates_kernel(
     // seeds, bound extra extensions by the preset's mate-search effort.
     if (params.dense_pairs) max_cands = min(max_cands, first + params.max_rescue_anchors);
     for (int i = 0; i < first; ++i)
-        cands_out[i] = ScoredCand{cand_tid[i], cand_pos[i], int16_t(lengths[r]), 0, cand_rc[i], 1u, 0};
+        cands_out[i] = ScoredCand{cand_tid[i], cand_pos[i], int16_t(lengths[r]), 0, cand_rc[i], 1u, cand_sampled[i]};
 
     // Resolve SA entries from rarest seeds first up to max_cands budget
     for (int32_t si = 0; si < ns && nc < max_cands; ++si) {
@@ -1258,6 +1266,7 @@ __global__ void enumerate_candidates_kernel(
                 cand_tid[nc] = c_tid;
                 cand_pos[nc] = c_pos;
                 cand_rc[nc]  = c_rc;
+                cand_sampled[nc] = occ > budget;
                 ++nc;
             }
         }
@@ -1267,7 +1276,7 @@ __global__ void enumerate_candidates_kernel(
     if (nc <= first) return;
     const uint32_t start = atomicAdd(num_jobs, uint32_t(nc - first));
     for (int i = first; i < nc; ++i) {
-        cands_out[i] = ScoredCand{cand_tid[i], cand_pos[i], 0, 0, cand_rc[i], 0u, 0};
+        cands_out[i] = ScoredCand{cand_tid[i], cand_pos[i], 0, 0, cand_rc[i], 0u, cand_sampled[i]};
         jobs[start + i - first] = base + i;
     }
 }
@@ -1318,9 +1327,26 @@ __device__ int compact_candidates(ScoredCand* hits, int count, bool multi_exact)
 }
 
 struct PlacementQueue {
+    // Lookup and extension finish on the same stream before mate rescue.
+    // Reuse their workspace for both rescue arrays, even at the anchor cap.
+    static constexpr size_t seed_bytes = MAX_SEEDS_TOTAL * sizeof(SeedHit);
+    static constexpr size_t bytes_per_read = seed_bytes + MAX_CANDS_HARD * sizeof(uint32_t);
+    static_assert(bytes_per_read >= MAX_RESCUE_PER_PAIR * (sizeof(RescueProbe) + sizeof(RescueResult)));
+    static_assert(seed_bytes % alignof(uint32_t) == 0 && sizeof(RescueProbe) % alignof(RescueResult) == 0);
+
     StageTimer& profile;
-    DeviceBuffer<uint32_t> jobs, count;
-    PlacementQueue(uint32_t capacity, StageTimer& timer) : profile(timer), jobs(size_t(capacity) * MAX_CANDS_HARD), count(1) {}
+    DeviceBuffer<uint8_t> workspace;
+    DeviceBuffer<uint32_t> count;
+    uint32_t* jobs;
+    PlacementQueue(uint32_t capacity, StageTimer& timer)
+        : profile(timer), workspace(capacity * bytes_per_read), count(1),
+          jobs(reinterpret_cast<uint32_t*>(workspace.get() + capacity * seed_bytes)) {}
+
+    SeedHit* seeds() { return reinterpret_cast<SeedHit*>(workspace.get()); }
+    RescueProbe* probes() { return reinterpret_cast<RescueProbe*>(workspace.get()); }
+    RescueResult* results(size_t capacity) {
+        return reinterpret_cast<RescueResult*>(workspace.get() + capacity * sizeof(RescueProbe));
+    }
 
     void score(Bt2IndexDeviceView idx, DeviceAlignParams params, const DeviceReads& reads,
                const uint32_t* active, uint32_t n, const ExactResult* exact, const uint32_t* order,
@@ -1472,16 +1498,20 @@ __global__ void pe_queue_rescue_kernel(
     int32_t cap = params.max_rescue_anchors;
     if (cap > MAX_RESCUE_PER_PAIR) cap = MAX_RESCUE_PER_PAIR;
 
-    // Count direct concordant pairs and track best direct pair score
+    // Count direct concordant pairs and track best direct pair score. Two
+    // settle the search unless one rests on a sampled placement of a repeat,
+    // which can pair with the unlisted ones in the window as well.
     int32_t direct_pairs = 0;
     int32_t best_direct_score = SCORE_NEG_INF;
+    bool sampled = false;
     for (int32_t i = 0; i < k1; ++i) {
         for (int32_t j = 0; j < k2; ++j) {
             int32_t fs, fsp;
             if (check_pe_concordant(m1[i].tid, m1[i].start, m1[i].start + m1[i].span, m1[i].rc,
                                     m2[j].tid, m2[j].start, m2[j].start + m2[j].span, m2[j].rc,
                                     params, fs, fsp)) {
-                if (++direct_pairs == 2) {
+                sampled |= m1[i].sampled || m2[j].sampled;
+                if (++direct_pairs == 2 && !sampled) {
                     task_offsets[a] = task_counts[a] = 0;
                     return;
                 }
@@ -1499,45 +1529,32 @@ __global__ void pe_queue_rescue_kernel(
         ? (best_direct_score - 24) : SCORE_NEG_INF;
     const int32_t eff_cap = have_direct ? min(cap, 4) : cap;
 
+    // Queue an anchor of one mate unless a placement of the other pairs with
+    // it. A sampled partner leaves the rest of its repeat in the window unseen.
+    auto queue = [&](const ScoredCand& anc, uint8_t mate, int32_t slot) {
+        if (anc.score < min_anc_score) return false;
+        const ScoredCand* others = mate ? m1 : m2;
+        const int32_t n_others = mate ? k1 : k2;
+        for (int32_t j = 0; j < n_others; ++j) {
+            int32_t fs, fsp;
+            if (!others[j].sampled &&
+                check_pe_concordant(anc.tid, anc.start, anc.start + anc.span, anc.rc,
+                                    others[j].tid, others[j].start, others[j].start + others[j].span,
+                                    others[j].rc, params, fs, fsp)) return false;
+        }
+        local_t[slot] = RescueTask{a, anc.tid, anc.start, anc.start + anc.span, anc.score, mate, anc.rc};
+        return true;
+    };
     int32_t i1 = 0, i2 = 0;
     while (nt < eff_cap && (i1 < k1 || i2 < k2)) {
-        bool pick1 = false;
-        if (i1 < k1 && i2 < k2) pick1 = (m1[i1].score >= m2[i2].score);
-        else if (i1 < k1) pick1 = true;
-
-        if (pick1) {
-            const ScoredCand& anc = m1[i1++];
-            if (anc.score < min_anc_score) continue;
-            bool matched = false;
-            for (int32_t j = 0; j < k2; ++j) {
-                int32_t fs, fsp;
-                if (check_pe_concordant(anc.tid, anc.start, anc.start + anc.span, anc.rc,
-                                        m2[j].tid, m2[j].start, m2[j].start + m2[j].span, m2[j].rc,
-                                        params, fs, fsp)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) {
-                local_t[nt++] = RescueTask{a, anc.tid, anc.start, anc.start + anc.span, anc.score, 0u, anc.rc};
-            }
-        } else {
-            const ScoredCand& anc = m2[i2++];
-            if (anc.score < min_anc_score) continue;
-            bool matched = false;
-            for (int32_t i = 0; i < k1; ++i) {
-                int32_t fs, fsp;
-                if (check_pe_concordant(m1[i].tid, m1[i].start, m1[i].start + m1[i].span, m1[i].rc,
-                                        anc.tid, anc.start, anc.start + anc.span, anc.rc,
-                                        params, fs, fsp)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) {
-                local_t[nt++] = RescueTask{a, anc.tid, anc.start, anc.start + anc.span, anc.score, 1u, anc.rc};
-            }
-        }
+        const bool pick1 = i1 < k1 && (i2 >= k2 || m1[i1].score >= m2[i2].score);
+        nt += pick1 ? queue(m1[i1++], 0u, nt) : queue(m2[i2++], 1u, nt);
+    }
+    // A repeat on one mate can fill the budget before the best placement of
+    // its partner anchors a search. That anchor replaces the weakest one.
+    if (nt == eff_cap && nt > 0) {
+        if (i1 == 0 && k1 > 0) queue(m1[0], 0u, nt - 1);
+        if (i2 == 0 && k2 > 0) queue(m2[0], 1u, nt - 1);
     }
 
     uint32_t base = nt ? atomicAdd(total_tasks, static_cast<uint32_t>(nt)) : 0u;
@@ -1582,26 +1599,32 @@ __global__ void pe_mate_rescue_warp_kernel(
     // Dovetailing permits an overlapping mate to extend past the anchor,
     // never an entirely outward-facing pair. Restrict the offset search to
     // locations that can form a valid FR pair, even on long insert spans.
-    int32_t w_start, w_end;
+    int32_t w_start;
+    const int right_limit = t.anchor_start + min(params.max_pe_span, contig_len - t.anchor_start);
+    int32_t w_end = right_limit;
     if (t.anchor_rc == 0u) {
         w_start = params.dovetail ? max(t.anchor_end - params.max_pe_span, t.anchor_start - mlen + 1)
                                   : max(t.anchor_start, t.anchor_end - mlen);
-        w_end = t.anchor_start + params.max_pe_span;
     } else {
         w_start = t.anchor_end - params.max_pe_span;
-        w_end = params.dovetail ? min(t.anchor_start + params.max_pe_span, t.anchor_end + mlen - 1)
-                                : min(t.anchor_end, t.anchor_start + mlen);
+        w_end = params.dovetail ? t.anchor_end + min(mlen - 1, right_limit - t.anchor_end)
+                                : t.anchor_start + min(mlen, t.anchor_end - t.anchor_start);
+    }
+    if (params.no_overlap) {
+        if (t.anchor_rc) w_end = min(w_end, t.anchor_start);
+        else w_start = max(w_start, t.anchor_end);
     }
     w_start = max(w_start, 0);
-    w_end = min(w_end, contig_len);
     if (w_end - w_start < mlen || mlen <= 0 || mlen > MAX_WIN) {
-        if (lane == 0u) probes[task_id] = RescueProbe{0, -1, SCORE_NEG_INF};
+        if (lane == 0u) probes[task_id] = RescueProbe{0, -1, SCORE_NEG_INF, 0, SCORE_NEG_INF};
         return;
     }
 
     const int32_t half_l = mlen >> 1;
     int32_t best_u = SCORE_NEG_INF;
     int32_t best_u_off = 0;
+    int32_t next_u = SCORE_NEG_INF;
+    int32_t next_u_off = 0;
     int32_t best_half_matches = -1;
     int32_t best_half_off = 0;
     uint8_t* wref = s_ref[warp_in_blk];
@@ -1612,6 +1635,14 @@ __global__ void pe_mate_rescue_warp_kernel(
         for (int32_t i = lane; i < tile_len; i += 32) wref[i] = ref.get(tile + i);
         __syncwarp();
         for (int32_t o = lane; o <= tile_len - mlen; o += 32) {
+            // Invalid offsets must not occupy both probe slots. With
+            // dovetailing the admissible offsets can span disjoint ranges.
+            if (params.min_pe_span || params.no_contain) {
+                int fs, span;
+                const int pos = w_start + tile + o;
+                if (!check_pe_concordant(t.tid, t.anchor_start, t.anchor_end, t.anchor_rc,
+                                         t.tid, pos, pos + mlen, mate_rc, params, fs, span)) continue;
+            }
             int32_t sc = 0;
             int32_t m_left = 0, m_right = 0;
             int32_t ref_n = 0;
@@ -1630,8 +1661,13 @@ __global__ void pe_mate_rescue_warp_kernel(
             }
             if (ref_n > mlen * 3 / 20) continue;
             if (sc > best_u) {
+                next_u = best_u;
+                next_u_off = best_u_off;
                 best_u = sc;
                 best_u_off = tile + o;
+            } else if (sc > next_u) {
+                next_u = sc;
+                next_u_off = tile + o;
             }
             int32_t hm = max(m_left, m_right);
             if (hm > best_half_matches) {
@@ -1642,11 +1678,19 @@ __global__ void pe_mate_rescue_warp_kernel(
         __syncwarp();
     }
 
-    // Reduce the best ungapped hit and the best half-match diagonal for indels.
+    // Reduce the two best ungapped hits and the best half-match diagonal for indels.
     for (int32_t delta = 16; delta > 0; delta >>= 1) {
         int32_t other_u = __shfl_down_sync(0xFFFFFFFFu, best_u, delta);
         int32_t other_uo = __shfl_down_sync(0xFFFFFFFFu, best_u_off, delta);
-        if (other_u > best_u) { best_u = other_u; best_u_off = other_uo; }
+        int32_t other_n = __shfl_down_sync(0xFFFFFFFFu, next_u, delta);
+        int32_t other_no = __shfl_down_sync(0xFFFFFFFFu, next_u_off, delta);
+        if (other_u > best_u) {
+            if (best_u > other_n) { other_n = best_u; other_no = best_u_off; }
+            next_u = other_n; next_u_off = other_no;
+            best_u = other_u; best_u_off = other_uo;
+        } else if (other_u > next_u) {
+            next_u = other_u; next_u_off = other_uo;
+        }
 
         int32_t other_h = __shfl_down_sync(0xFFFFFFFFu, best_half_matches, delta);
         int32_t other_ho = __shfl_down_sync(0xFFFFFFFFu, best_half_off, delta);
@@ -1655,7 +1699,8 @@ __global__ void pe_mate_rescue_warp_kernel(
 
     if (lane == 0u) {
         const bool second = abs(best_half_off - best_u_off) > 4 && best_half_matches >= half_l - 4;
-        probes[task_id] = RescueProbe{w_start + best_u_off, second ? w_start + best_half_off : -1, best_u};
+        probes[task_id] = RescueProbe{w_start + best_u_off, second ? w_start + best_half_off : -1, best_u,
+                                      w_start + next_u_off, next_u};
     }
 }
 
@@ -1692,18 +1737,56 @@ __global__ void score_rescues_kernel(
 
     const int min_score = bt2_min_score(mlen, params);
     const int gap_cost = min(params.rdg_open + params.rdg_ext, params.rfg_open + params.rfg_ext);
+    // Bowtie2 keeps a placement of the mate only if it shares no cell with an
+    // earlier one, whether or not that one paired with the anchor.
+    struct Placement { int lo, hi, score; bool paired; } found[4];
+    int n_found = 0;
     RescueResult best{};
+    auto place = [&](int start, int span, int sc) {
+        if (sc < min_score) return false;
+        int fs, fsp;
+        const bool paired = rescue_r2
+            ? check_pe_concordant(t.tid, t.anchor_start, t.anchor_end, t.anchor_rc,
+                                  t.tid, start, start + span, mate_rc, params, fs, fsp)
+            : check_pe_concordant(t.tid, start, start + span, mate_rc,
+                                  t.tid, t.anchor_start, t.anchor_end, t.anchor_rc, params, fs, fsp);
+        found[n_found++] = Placement{min(start, start + span - mlen), max(start, start + span - mlen), sc, paired};
+        return paired;
+    };
     if (params.mode == 0 && probe.score > -gap_cost && probe.score >= min_score) {
-        best = RescueResult{probe.start, int16_t(mlen), int16_t(probe.score), 1u, {}};
+        if (place(probe.start, mlen, probe.score))
+            best = RescueResult{probe.start, int16_t(mlen), int16_t(probe.score), 1u};
     } else {
         auto extend = [&](int pos) {
             int start = 0, span = 0;
             int sc = score_candidate(idx, params, mseq, mpen, mlen, mate_rc, t.tid, pos, start, span);
-            if (sc >= min_score && (!best.valid || sc > best.score))
-                best = RescueResult{start, int16_t(span), int16_t(sc), 1u, {}};
+            if (place(start, span, sc) && (!best.valid || sc > best.score))
+                best = RescueResult{start, int16_t(span), int16_t(sc), 1u};
         };
         extend(probe.start);
         if (probe.alternative >= 0) extend(probe.alternative);
+    }
+    // The two best ungapped placements can be distinct from those. Bowtie2
+    // also drops one that a gap joins to a paired placement at a better
+    // score. The first stands in for an extension that left the window and
+    // the next competes with the pair for its MAPQ.
+    const int starts[2] = {probe.start, probe.other}, scores[2] = {probe.score, probe.other_score};
+    for (int i = 0; i < 2 && params.mode == 0 && !best.other_valid; ++i) {
+        bool distinct = scores[i] >= min_score;
+        for (int k = 0; k < n_found && distinct; ++k) {
+            const Placement& f = found[k];
+            const int joined = starts[i] > f.hi ? f.score - params.rdg_open - params.rdg_ext * (starts[i] - f.hi)
+                                                : f.score - params.rfg_open - params.rfg_ext * (f.lo - starts[i]);
+            distinct = (starts[i] < f.lo || starts[i] > f.hi) && !(f.paired && scores[i] <= joined);
+        }
+        if (!distinct || !place(starts[i], mlen, scores[i])) continue;
+        if (!best.valid) {
+            best = RescueResult{starts[i], int16_t(mlen), int16_t(scores[i]), 1u};
+        } else {
+            best.other_valid = 1u;
+            best.other_start = starts[i];
+            best.other_score = int16_t(scores[i]);
+        }
     }
     results[task_id] = best;
 }
@@ -1840,13 +1923,17 @@ __global__ void pe_select_final_kernel(
         const RescueResult& rr = rescue_res[toff + ti];
         if (!rr.valid) continue;
         const RescueTask& rt = tasks[toff + ti];
-        if (rt.anchor_mate == 0u) {
-            add_pair(rt.tid, rt.anchor_start, rt.anchor_end, rt.anchor_rc, rt.anchor_score,
-                     rt.tid, rr.start, rr.start + rr.span, 1u - rt.anchor_rc, rr.score, 1u);
-        } else {
-            add_pair(rt.tid, rr.start, rr.start + rr.span, 1u - rt.anchor_rc, rr.score,
-                     rt.tid, rt.anchor_start, rt.anchor_end, rt.anchor_rc, rt.anchor_score, 1u);
-        }
+        auto add_rescued = [&](int32_t start, int32_t end, int16_t score) {
+            if (rt.anchor_mate == 0u) {
+                add_pair(rt.tid, rt.anchor_start, rt.anchor_end, rt.anchor_rc, rt.anchor_score,
+                         rt.tid, start, end, 1u - rt.anchor_rc, score, 1u);
+            } else {
+                add_pair(rt.tid, start, end, 1u - rt.anchor_rc, score,
+                         rt.tid, rt.anchor_start, rt.anchor_end, rt.anchor_rc, rt.anchor_score, 1u);
+            }
+        };
+        add_rescued(rr.start, rr.start + rr.span, rr.score);
+        if (rr.other_valid) add_rescued(rr.other_start, rr.other_start + (rt.anchor_mate == 0u ? l2 : l1), rr.other_score);
     }
 
     if (best.pair_score == SCORE_NEG_INF) {
@@ -1974,7 +2061,7 @@ static void align_single_batches(const Bt2Index& index, FastqPipeline& input, co
     DeviceBuffer<AlignedFragment> d_frags(B);
     DeviceBuffer<uint32_t> d_active_ids(B), d_active_cnt(1), d_order(B), d_stats(8);
     PlacementQueue placements(B, profile);
-    DeviceBuffer<SeedHit> d_seeds(static_cast<size_t>(B) * MAX_SEEDS_TOTAL);
+    auto* d_seeds = placements.seeds();
     cuda_check(cudaMemset(d_stats, 0, 8 * sizeof(uint32_t)), "memset d_stats");
 
     std::vector<AlignedFragment> h_frags(device && !cfg.emit_sam ? 0 : B);
@@ -2076,7 +2163,7 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     DeviceBuffer<AlignedFragment> d_frags(B);
     DeviceBuffer<uint32_t> d_active_ids(B), d_active_cnt(1), d_order(B), d_stats(8);
     PlacementQueue placements(B, profile);
-    DeviceBuffer<SeedHit> d_seeds(static_cast<size_t>(B) * MAX_SEEDS_TOTAL);
+    auto* d_seeds = placements.seeds();
     const size_t candidates = static_cast<size_t>(B) * MAX_CANDS_HARD;
     DeviceBuffer<ScoredCand> d_cands1(candidates), d_cands2(candidates);
     DeviceBuffer<int32_t> d_nc1(B), d_nc2(B);
@@ -2085,8 +2172,8 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     // left uninitialized tasks visible to the rescue kernel on repetitive data.
     const uint32_t max_tasks = B * std::min(dparams.max_rescue_anchors, MAX_RESCUE_PER_PAIR);
     DeviceBuffer<RescueTask> d_tasks(max_tasks);
-    DeviceBuffer<RescueProbe> d_probes(max_tasks);
-    DeviceBuffer<RescueResult> d_rescue_res(max_tasks);
+    auto* d_probes = placements.probes();
+    auto* d_rescue_res = placements.results(max_tasks);
     DeviceBuffer<uint32_t> d_task_off(B), d_task_cnt(B), d_total_tasks(1);
     cuda_check(cudaMemset(d_stats, 0, 8 * sizeof(uint32_t)), "memset d_stats");
 
