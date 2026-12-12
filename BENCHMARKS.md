@@ -238,11 +238,23 @@ This check removes alignment and filtering differences. Both callers used the sa
 | Mouse LIB003715 | Paired-end narrow | 174,393 / 174,393 | 172,139 / 172,139 |
 | **Total** | | **348,205 / 348,205** | **344,211 / 344,211** |
 
+The two broad-peak libraries contributed 132,048 rows before masking. LIB003678 was pig H3K4me1 ChIP-seq (ERR2731933), processed as single-end. LIB003726 was paired-end mouse H3K27me3 CUT&Tag (SRR28400330). This comparison starts after alignment and filtering, so it does not measure broad-peak agreement or speed from FASTQ.
+
 We also compared `macs3 callpeak` against MACS3 3.0.4 on 60 synthetic BED and BEDPE cases. They produced identical peak rows on 53 valid cases. Both rejected the other seven for invalid background windows. The cases covered duplicate limits, treatment and control scaling, narrow and broad calls, shifts, gaps and cutoffs.
 
 ## Reproduce the README figures
 
-Run `python3 scripts/plot_benchmarks.py` with Matplotlib installed. It writes SVGs to `docs/` and PDF and PNG copies to `build/figures/`. The plots use the current nvichip and reference results only.
+From the repository root, run these commands in a Python environment with Matplotlib. PyMuPDF and resvg-py are optional for the workflow PDF and PNG.
+
+```bash
+python3 -m pip install matplotlib pymupdf resvg-py
+python3 scripts/draw_workflow.py
+python3 scripts/plot_benchmarks.py
+```
+
+The [workflow](docs/workflow.svg) illustrates a paired-end narrow peak call. The script computes the pileup from the eight fragments drawn in blue. The background and peak interval illustrate the method and carry no measured significance. The SVG needs only the Python standard library. The script writes the PDF and PNG to `build/workflow/`.
+
+The [benchmark plots](docs/FIGURE_CONTRACT.md) use the current nvichip and reference results. The script writes desktop and stacked SVGs to `docs/` and PDF, PNG and TIFF copies of the desktop figures to `build/figures/`.
 
 - The timing and coverage panels use the [QC timings](docs/qc-runs.csv), [mouse comparisons](docs/mouse-comparison.csv) and [fly comparisons](docs/replicate-checks.csv).
 - The [31 paired-end mouse peaks](docs/mouse-peak-positions.csv) each have one overlapping reference interval. Coordinates are zero-based with exclusive ends. Summit positions equal the start plus the narrowPeak offset. We sort by MACS3 width, preserving file order for ties, and subtract the MACS3 midpoint from both calls.
