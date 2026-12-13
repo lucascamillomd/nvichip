@@ -294,8 +294,4 @@ bowtie2 "${args[@]}" -p 12 -S reference.sam
 python3 tests/compare_pairs.py candidate.sam reference.sam --min-mapq 30
 ```
 
-The repository excludes FASTQ, reference indexes and production outputs. The five-library check requires the corresponding Tree of Life cache under `TOLC_ROOT`. Strict mode reports an error if a library is missing or any peak row or retained count differs.
-
-```bash
-TOLC_ROOT=/path/to/tree-of-life-clock python3 tests/validate_and_bench.py --part macs3 --strict
-```
+The repository excludes FASTQ, reference indexes and production outputs.
