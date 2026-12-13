@@ -23,6 +23,11 @@ def check(binary, work):
         result = subprocess.run([binary, *prefix, "--version"], cwd=work, check=True,
                                 capture_output=True, text=True)
         assert result.stdout.startswith("nvichip 2.0") and not result.stderr
+    usage = subprocess.run([binary, "--help"], cwd=work, check=True, capture_output=True, text=True).stderr
+    broad = next(line for line in usage.splitlines() if line.lstrip().startswith("--broad "))
+    assert "run, batch and callpeaks" in broad, broad
+    assert "tethered cleavage" in usage and "Tn5" in usage
+    assert "run, batch and callpeaks to 0.01" in usage
 
     def run(*args, expect=None):
         proc = subprocess.run([binary, *args], cwd=work, capture_output=True, text=True)

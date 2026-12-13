@@ -68,6 +68,9 @@ Inputs and outputs
 
 Assay defaults
   --assay <name>            chip-seq | cut-and-run | cut-and-tag | mint-chip
+                            chip-seq, mint-chip: 500 bp span, no dovetail, remove duplicates
+                            cut-and-run: 1000 bp span and dovetail (tethered cleavage), remove duplicates
+                            cut-and-tag: as cut-and-run, keep and mark duplicates (Tn5 bias, low input)
 
 Alignment options
   --very-fast | --fast | --sensitive (default) | --very-sensitive
@@ -103,7 +106,7 @@ Filtering and duplicate selection
 Peak calling options
   --paired                  Treat SAM/BAM input in `callpeaks` as paired-end (BAMPE)
   -g, --gsize N|hs|mm|ce|dm         Effective genome size (default: auto ACGT bases on calling contigs)
-  -q, --qvalue <float>      FDR cutoff (callpeak defaults to 0.05, run and callpeaks to 0.01)
+  -q, --qvalue <float>      FDR cutoff (callpeak defaults to 0.05, run, batch and callpeaks to 0.01)
   -p, --pvalue FLOAT        Use unadjusted p-values (short -p only for peak commands)
   --keep-dup all|auto|N     Limit identical tags or templates after pooling
   --fe-cutoff FLOAT         Minimum fold enrichment (default 1)
@@ -113,7 +116,8 @@ Peak calling options
   --scale-to small|large    Scale to smaller or larger library (--to-large selects large)
   --verbose 0..3            Suppress callpeak summary at levels 0 and 1
   --nomodel                 Use --extsize or 200 bp for single-end callpeak
-  --broad                   Call broad peaks (genome background, cutoff 0.10, 2 kb extension)
+  --broad                   Call broad peaks. In run, batch and callpeaks: genome background,
+                            cutoff 0.10, 2 kb extension. In callpeak: local background
   --broad-cutoff <float>    Level-2 broad q-value cutoff (default: 0.10)
   --broad-pileup <mode>     Paired broad peaks: native (default) | fixed (extend mate 1)
   --broad-bg <mode>         genome (--nolambda, default) | local
