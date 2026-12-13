@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare filtered CGF placements to a Tree of Life NPZ or a prefiltered paired BAM.
+"""Compare filtered paired CGF placements to a prefiltered paired BAM.
 
 The comparison uses sets of (contig, start, footprint, read-1 strand).
 For paired inputs the footprint is absolute TLEN, as used for BAMPE.
@@ -30,14 +30,14 @@ def keys(start, length, strand):
     return np.unique((start << 32) | (length << 1) | (strand & 1))
 
 
-def groups(names, tid, starts, span, flags, extra, delta=False):
+def groups(names, tid, starts, span, flags, extra):
     if np.any(tid[:-1] > tid[1:]) or (tid.size and (tid[0] < 0 or tid[-1] >= len(names))):
         raise ValueError("Expected fragments grouped in reference order")
     boundaries = np.cumsum(np.bincount(tid.astype(np.intp), minlength=len(names)))
     for i, name in enumerate(names):
         first, last = boundaries[i-1] if i else 0, boundaries[i]
         sl = slice(first, last)
-        start = np.cumsum(starts[sl], dtype=np.int64) if delta else starts[sl]
+        start = starts[sl]
         length = span[sl].astype(np.int64)
         if extra is not None:
             length += extra[sl]
@@ -62,14 +62,8 @@ def read_cgf(path):
 
 
 def reference(path, paired):
-    if path.suffix == ".npz":
-        with np.load(path) as data:
-            names = data["contig_names"].astype(str).tolist()
-            yield from groups(names, data["tid"], data["start"], data["span"], data["flags"],
-                              data["extra"] if paired else None, delta=True)
-        return
     if not paired or path.suffix != ".bam":
-        raise ValueError("Use a matching NPZ or a filtered paired BAM")
+        raise ValueError("Use a filtered paired BAM")
     import pysam
 
     by_contig = defaultdict(list)

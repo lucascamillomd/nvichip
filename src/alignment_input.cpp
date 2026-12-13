@@ -81,7 +81,7 @@ void read_alignments(const std::string& path, bool paired, int threads,
     if (fragments.empty()) throw std::runtime_error(paired ? "No proper paired templates in " + path
                                                          : "No mapped primary tags in " + path);
 #else
-    throw std::runtime_error("SAM/BAM input requires HTSlib. Rebuild with HTS_PREFIX or use CGF/NPZ.");
+    throw std::runtime_error("SAM/BAM input requires HTSlib. Rebuild with HTS_PREFIX or use CGF, BED or BEDPE.");
 #endif
 }
 
@@ -193,8 +193,9 @@ void load_peak_input(const std::vector<std::string>& files, const std::string& f
         auto& out = first ? fragments : next;
         std::string type = format;
         if (type == "AUTO") {
-            if (path.ends_with(".npz")) type = "NPZ";
-            else if (path.ends_with(".bedpe") || path.ends_with(".bedpe.gz")) type = "BEDPE";
+            if (path.ends_with(".npz"))
+                throw std::runtime_error("Unsupported input: " + path + " (use CGF, SAM, BAM, BED or BEDPE)");
+            if (path.ends_with(".bedpe") || path.ends_with(".bedpe.gz")) type = "BEDPE";
             else if (path.ends_with(".bed") || path.ends_with(".bed.gz")) type = "BED";
             else if (path == "-" || path.ends_with(".sam") || path.ends_with(".sam.gz") ||
                      path.ends_with(".bam")) type = paired ? "BAMPE" : "BAM";
@@ -209,8 +210,7 @@ void load_peak_input(const std::vector<std::string>& files, const std::string& f
             read_bed(path, paired, fragments, contigs);
             continue;
         }
-        if (type == "NPZ") read_tolc_npz(path, out, reference);
-        else if (type == "CGF") read_fragments_bin(path, out, reference, paired);
+        if (type == "CGF") read_fragments_bin(path, out, reference, paired);
         else {
             paired = type == "BAMPE";
             read_alignments(path, paired, threads, out, reference);

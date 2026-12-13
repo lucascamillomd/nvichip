@@ -34,12 +34,12 @@ R"(nvichip | GPU alignment and peak calling for ChIP-seq
 Usage:
   nvichip --version            Print the nvichip version and exit
   nvichip bowtie2 -x INDEX (-U reads.fq.gz | -1 r1.fq.gz -2 r2.fq.gz) [-S out.sam]
-  nvichip macs3 callpeak -t FILE... [-c FILE...] [-f BAM|BAMPE|SAM|BED|BEDPE|CGF|NPZ] [-n NAME]
+  nvichip macs3 callpeak -t FILE... [-c FILE...] [-f BAM|BAMPE|SAM|BED|BEDPE|CGF] [-n NAME]
   nvichip run       [options]   Align FASTQ reads, filter fragments and call peaks
   nvichip batch     [options]   Process multiple libraries with one index load
   nvichip align     [options]   Align and filter reads with optional CGF, SAM or BAM output
   nvichip callpeaks [options]   Call peaks from filtered alignments or fragments
-  nvichip spp       [options]   GPU SPP strand cross-correlation fragment length from .cgf or .npz
+  nvichip spp       [options]   GPU SPP strand cross-correlation fragment length from .cgf
 
 Inputs and outputs
   -x <prefix>               Bowtie2 index prefix (<prefix>.1.bt2 .. .4.bt2)
@@ -51,7 +51,7 @@ Inputs and outputs
   --control-1 <fq,...>      Optional matched control PE R1 FASTQ(.gz)
   --control-2 <fq,...>      Optional matched control PE R2 FASTQ(.gz)
   -t, --treatment FILE...   Treatment fragments or alignments (callpeak, callpeaks, spp)
-  -f, --format FORMAT       AUTO (default), SAM, BAM, BAMPE, BED, BEDPE, CGF, NPZ. BAMPE uses actual spans.
+  -f, --format FORMAT       AUTO (default), SAM, BAM, BAMPE, BED, BEDPE, CGF. BAMPE uses actual spans.
   -c, --control FILE...     Optional pooled control fragments or alignments
   -o, --outdir <dir>        Output directory (default: .)
   -n, --name <prefix>       Output prefix (NA in callpeak, peaks in run/callpeaks)
@@ -101,7 +101,7 @@ Filtering and duplicate selection
   --seed <int>              Seed for the calling and SPP sampling streams (default: 42)
 
 Peak calling options
-  --paired                  Treat .cgf/.npz input in `callpeaks` as paired-end
+  --paired                  Treat SAM/BAM input in `callpeaks` as paired-end (BAMPE)
   -g, --gsize N|hs|mm|ce|dm         Effective genome size (default: auto ACGT bases on calling contigs)
   -q, --qvalue <float>      FDR cutoff (callpeak defaults to 0.05, run and callpeaks to 0.01)
   -p, --pvalue FLOAT        Use unadjusted p-values (short -p only for peak commands)
@@ -278,7 +278,7 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (arg == "-c" || arg == "--control") pool(a.control_files);
         else if (arg == "-f" || arg == "--format") {
             a.format = need("--format");
-            if (a.format != "CGF" && a.format != "NPZ" && a.format != "BAM" && a.format != "BAMPE" &&
+            if (a.format != "CGF" && a.format != "BAM" && a.format != "BAMPE" &&
                 a.format != "BED" && a.format != "BEDPE" && a.format != "SAM" && a.format != "AUTO") throw std::runtime_error("Unsupported format: " + a.format);
             if (!calling && a.subcmd != "spp") throw std::runtime_error("Alignment reads must be Phred+33 FASTQ");
         }

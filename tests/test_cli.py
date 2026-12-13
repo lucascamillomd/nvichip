@@ -7,7 +7,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 
 def write_cgf(path, names=("a", "b"), paired=False, tid=0, copies=40):
@@ -17,23 +16,6 @@ def write_cgf(path, names=("a", "b"), paired=False, tid=0, copies=40):
             out.write(struct.pack("<I", len(name)) + name.encode() + struct.pack("<q", 1000000))
         for pos in [100, 200] * copies:
             out.write(struct.pack("<6ih4BH", tid, pos, 50, 0, pos, 0, 0, 42, 42, 16, 0, 50))
-
-
-def write_npz(path, bad_shape=False):
-    def array(kind, values, fmt):
-        n = len(values)
-        header = f"{{'descr': '{kind}', 'fortran_order': False, 'shape': ({n},), }}"
-        header = header.ljust(117).encode() + b"\n"
-        return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header + struct.pack(f"<{n}{fmt}", *values)
-
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr("contig_names.npy", array("|S1", [b"a", b"b"], "c"))
-        z.writestr("contig_lengths.npy", array("<i8", [1000000, 1000000], "q"))
-        z.writestr("tid.npy", array("|u1", [0] * 80, "B"))
-        z.writestr("start.npy", array("<i4", ([100] + [0] * 39) * 2, "i"))
-        z.writestr("span.npy", array("<u2", [50] * 80, "H"))
-        z.writestr("extra.npy", array("|i1", [0] * 80, "b"))
-        z.writestr("flags.npy", array("|u1", [0] * (79 if bad_shape else 80), "B"))
 
 
 def check(binary, work):
@@ -189,10 +171,8 @@ def check(binary, work):
     write_cgf(work / "paired.cgf", paired=True)
     write_cgf(work / "ctrl.cgf", ("b", "a"), tid=1)
     write_cgf(work / "wrong.cgf", ("a", "c"))
-    write_npz(work / "reads.npz")
-    write_npz(work / "short.npz", bad_shape=True)
     (work / "broken.cgf").write_bytes((work / "reads.cgf").read_bytes()[:-1])
-    (work / "empty.npz").write_bytes(b"PK")
+    (work / "reads.npz").write_bytes(b"PK")
     (work / "bad.tsv").write_text("sample\tchip-seq\tnarrow\ttypo\tr1\t-\n")
 
     run("bowtie2", "-x", "idx", "-1", "-", "-2", "-", expect="stdin")
@@ -216,8 +196,9 @@ def check(binary, work):
     run("callpeaks", "-t", "reads.cgf", "--calling-contigs", "a", expect="during alignment")
     run("callpeaks", "-t", "reads.cgf", "-c", "paired.cgf", expect="layouts differ")
     run("callpeaks", "-t", "reads.cgf", "-c", "wrong.cgf", expect="reference differs")
-    run("callpeaks", "-t", "short.npz", expect="column length")
-    run("callpeaks", "-t", "empty.npz", expect="Truncated NPZ")
+    run("callpeaks", "-t", "reads.cgf", "-f", "NPZ", expect="Unsupported format: NPZ")
+    run("callpeaks", "-t", "reads.npz", expect="Unsupported input: reads.npz")
+    run("spp", "-t", "reads.npz", expect="Unsupported input: reads.npz")
     run("callpeaks", "-t", "broken.cgf", expect="record count")
 
     run("bowtie2", "-x", "idx", "-U", "one", "-N", "2", expect="-N")
@@ -271,30 +252,29 @@ def check(binary, work):
     def peaks(path):
         return (work / path / "peaks.broadPeak").read_text()
 
-    for suffix in ("npz", "cgf"):
-        run("callpeaks", "-t", "reads." + suffix, "--extsize", "100",
-            "--frip-extsize", "40", "--broad", "-o", suffix)
-        stats = json.loads((work / suffix / "metrics.json").read_text())["peaks"]
-        assert "median_span_bp" not in stats
-        assert stats["d_used"] == 100 and stats["frip"] == 1 and stats["called"] == 1
-        assert stats["qvalue"] == .01
-        assert stats["overlap_extension_bp"] == 40
-    assert peaks("npz") == peaks("cgf") and peaks("npz").startswith("a\t100\t300\t")
+    run("callpeaks", "-t", "reads.cgf", "--extsize", "100",
+        "--frip-extsize", "40", "--broad", "-o", "cgf")
+    stats = json.loads((work / "cgf" / "metrics.json").read_text())["peaks"]
+    assert "median_span_bp" not in stats
+    assert stats["d_used"] == 100 and stats["frip"] == 1 and stats["called"] == 1
+    assert stats["qvalue"] == .01
+    assert stats["overlap_extension_bp"] == 40
+    assert peaks("cgf").startswith("a\t100\t300\t")
     run("callpeaks", "-t", "reads.cgf", "-c", "ctrl.cgf", "--extsize", "100", "-o", "ctrl")
     assert not (work / "ctrl/peaks.narrowPeak").read_text()
 
     (work / "bad.bed").write_text("a\t150\t4294967297\n")
-    run("callpeaks", "-t", "reads.npz", "--mask", "bad.bed", expect="Invalid BED interval")
+    run("callpeaks", "-t", "reads.cgf", "--mask", "bad.bed", expect="Invalid BED interval")
     (work / "mask.bed.gz").write_bytes(gzip.compress(
         b"#mask\ntrack name=mask\nb\t11\t12\t" + b"n" * 9000 + b"\na\t150\t151"))
-    run("callpeaks", "-t", "reads.npz", "--broad", "--extsize", "100",
+    run("callpeaks", "-t", "reads.cgf", "--broad", "--extsize", "100",
         "--mask", "mask.bed.gz", "-o", "masked")
-    assert not peaks("masked") and (work / "masked/masked_peaks.broadPeak").read_text() == peaks("npz")
-    run("callpeaks", "-t", "reads.npz", "--broad", "--extsize", "100", "-o", "masked")
-    assert peaks("masked") == peaks("npz") and not (work / "masked/masked_peaks.broadPeak").read_text()
+    assert not peaks("masked") and (work / "masked/masked_peaks.broadPeak").read_text() == peaks("cgf")
+    run("callpeaks", "-t", "reads.cgf", "--broad", "--extsize", "100", "-o", "masked")
+    assert peaks("masked") == peaks("cgf") and not (work / "masked/masked_peaks.broadPeak").read_text()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="nvichip-cli-") as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder))
-    print("[PASS] CLI validation, CGF and NPZ, control remapping and masking")
+    print("[PASS] CLI validation, CGF, control remapping and masking")

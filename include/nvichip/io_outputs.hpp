@@ -51,11 +51,4 @@ void read_fragments_bin(
     bool& paired
 );
 
-// Read Tree of Life calling.npz and fragments.npz files with zlib.
-void read_tolc_npz(
-    const std::string& path,
-    std::vector<AlignedFragment>& frags,
-    std::vector<ContigInfo>& contigs
-);
-
 } // namespace nvichip

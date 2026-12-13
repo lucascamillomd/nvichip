@@ -32,7 +32,7 @@ using namespace nvichip;
 namespace {
 
 int run_spp_subcmd(CliArgs& a) {
-    if (a.treat_files.empty()) throw std::runtime_error("spp requires -t <file.cgf|file.npz>");
+    if (a.treat_files.empty()) throw std::runtime_error("spp requires -t <file.cgf>");
     std::vector<AlignedFragment> frags;
     std::vector<ContigInfo> contigs;
     bool paired = false;
