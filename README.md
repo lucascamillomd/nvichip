@@ -48,6 +48,10 @@ H3K27me3 selects broad peaks, so this writes only `methylation/peaks.broadPeak`.
 
 Use `--control-1` and `--control-2` for paired controls. For single-end narrow peaks, nvichip estimates fragment length unless you specify `--extsize N` in base pairs.
 
+Paired-end broad calls now use each observed fragment span by default (`--broad-pileup native`). For a comparison with MACS3 BEDPE and an input control, also set `--broad-bg local`. The default broad background remains genome-wide.
+
+To reproduce the earlier paired-end smoothing in `run`, `batch` or `callpeaks`, use `--broad-pileup fixed`. This extends the first mate by 2,000 bp unless you supply `--extsize N`. With native paired spans, `--extsize` does not override the observed fragment and `--shift` must be zero. Single-end broad calls still use fixed extension.
+
 </details>
 
 ## Outputs

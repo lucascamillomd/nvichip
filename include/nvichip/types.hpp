@@ -186,7 +186,7 @@ struct PeakConfig {
     bool trackline = false;
     double ratio = 1.0;
     float fe_cutoff = 1.0f;
-    bool broad_paired_spans = false; // MACS3 BAMPE uses observed fragments even for broad peaks
+    bool broad_paired_spans = true;  // Use observed templates unless fixed R1 extension is requested
     double broad_cutoff = 0.10;
     BroadBackground broad_background = BroadBackground::Genome;
     int32_t broad_extension_bp = 2000;
