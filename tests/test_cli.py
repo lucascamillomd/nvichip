@@ -249,6 +249,18 @@ def check(binary, work):
     write_cgf(work / "empty.cgf", paired=True, copies=0)
     run("callpeaks", "-t", "empty.cgf", "-o", "empty")
     assert "median_span_bp" not in json.loads((work / "empty/metrics.json").read_text())["peaks"]
+    for label, flags, expected in (
+        ("default", ["--broad"], 50),
+        ("native", ["--mark", "H3K27me3", "--broad-pileup", "native"], 50),
+        ("fixed", ["--broad-pileup", "fixed", "--broad"], 2000),
+        ("custom", ["--broad", "--extsize", "130", "--broad-pileup", "fixed"], 130),
+    ):
+        run("callpeaks", "-t", "paired.cgf", *flags, "-o", "paired-" + label)
+        info = json.loads((work / ("paired-" + label) / "metrics.json").read_text())["peaks"]
+        assert info["d_used"] == expected and info["minlen_used"] == expected
+    run("callpeaks", "-t", "paired.cgf", "--broad", "--broad-pileup", "other", expect="native or fixed")
+    run("callpeak", "-t", "paired.cgf", "--broad", "--broad-pileup", "fixed", expect="native paired spans")
+    run("run", "-xidx", "-1one", "-2two", "--broad", "--shift", "1", expect="--shift")
 
     def peaks(path):
         return (work / path / "peaks.broadPeak").read_text()

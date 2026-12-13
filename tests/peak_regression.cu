@@ -138,7 +138,6 @@ void test_paired_template_means() {
     // mean, 799 bp, and not across four times the truncated 199 bp.
     cfg = PeakConfig{};
     cfg.mark_class = MarkClass::Broad;
-    cfg.broad_paired_spans = true;
     reads.assign(30, tag(1000, 200));
     reads.insert(reads.end(), 10, tag(1000, 199));
     reads.insert(reads.end(), 40, tag(1998, 200));

@@ -116,9 +116,10 @@ Peak calling options
   --nomodel                 Use --extsize or 200 bp for single-end callpeak
   --broad                   Enable broad domain calling
   --broad-cutoff <float>    Level-2 broad q-value cutoff (default: 0.10)
+  --broad-pileup <mode>     Paired broad peaks: native (default) | fixed (extend mate 1)
   --broad-bg <mode>         genome (--nolambda, default) | local
   --nolambda                Disable local lambda (use genome-wide background)
-  --extsize <int>           SE extension size (default: auto via GPU SPP; 2000 for broad)
+  --extsize <int>           SE or fixed pileup extension (default: auto via GPU SPP; 2000 for broad)
   --frip-extsize <int>      SE fragment length for counts and FRiP (default: SPP for broad)
   --shift <int>             Read 5' shift (default: 0)
   -s, --tsize <int>         Tag size override (ignored for paired callpeak input)
@@ -207,7 +208,6 @@ CliArgs parse_cli(int argc, char** argv) {
         a.keep_dup = 1;
         a.peak.qvalue = 0.05;
         a.peak.broad_background = BroadBackground::Local;
-        a.peak.broad_paired_spans = true;
         a.peak.broad_extension_bp = 200;
     }
     if (a.subcmd == "bowtie2") {
@@ -491,6 +491,14 @@ CliArgs parse_cli(int argc, char** argv) {
         }
         else if (arg == "--broad") a.force_broad = true;
         else if (arg == "--broad-cutoff") a.peak.broad_cutoff = number<double>(need("--broad-cutoff"), "--broad-cutoff");
+        else if (arg == "--broad-pileup") {
+            auto mode = need("--broad-pileup");
+            if (mode != "native" && mode != "fixed")
+                throw std::runtime_error("--broad-pileup expects native or fixed");
+            if (a.macs && mode == "fixed")
+                throw std::runtime_error("callpeak requires native paired spans");
+            a.peak.broad_paired_spans = mode == "native";
+        }
         else if (arg == "--broad-bg") {
             std::string b = need("--broad-bg");
             if (b == "genome") { a.peak.broad_background = BroadBackground::Genome; a.peak.nolambda = true; }

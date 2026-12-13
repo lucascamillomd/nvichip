@@ -84,7 +84,7 @@ void call_and_write(CliArgs& a, const std::vector<ContigInfo>& contigs,
                     const DeviceLibrary* device_treat = nullptr, const DeviceLibrary* device_ctrl = nullptr) {
     const bool paired = a.align.paired;
     const bool broad = a.peak.mark_class == MarkClass::Broad;
-    // A broad domain uses a fixed smoothing window, but QC counts the
+    // A single-end broad domain uses fixed smoothing, but QC counts the
     // library's measured fragments, just as for a narrow mark.
     int32_t overlap_length = 0;
     if (!paired && (!broad || a.macs || !a.peaks_only)) {
@@ -194,6 +194,8 @@ int run_callpeaks_subcmd(CliArgs& a) {
 }
 
 void validate_library(const CliArgs& a) {
+    if (a.align.paired && a.peak.mark_class == MarkClass::Broad && a.peak.broad_paired_spans && a.peak.shift)
+        throw std::runtime_error("--shift must be zero for paired fragment pileups");
     int pipes = 0;
     for (const auto* paths : {&a.se_files, &a.r1_files, &a.r2_files, &a.ctrl_se, &a.ctrl_r1, &a.ctrl_r2})
         pipes += std::count(paths->begin(), paths->end(), "-");
