@@ -1,7 +1,7 @@
 """GPU alignment regression cases using a tiny deterministic Bowtie2 index.
 
 Run with python tests/align_regression.py when bowtie2-build is on PATH.
-Alternatively pass --docker-image tolc/bowtie2:2.5.5-v256 to use a local image.
+Alternatively pass --docker-image <bowtie2-image> to use a local Bowtie2 image.
 """
 
 import argparse
