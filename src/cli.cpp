@@ -132,7 +132,8 @@ Peak calling options
 Narrow SE FASTQ runs recheck near-tied estimates on all reads after a 15M sample.
 Use nvichip -x ... or nvichip callpeak ... as shorthand. callpeak uses MACS-style
 output names, local background, --keep-dup 1, and native spans for broad BAMPE.
-run and callpeaks retain Tree of Life defaults. SAM/BAM input needs HTSlib.
+run, batch and callpeaks call at q <= 0.01, a stricter cutoff for calling directly
+from FASTQ; callpeak matches MACS3 at q <= 0.05. SAM/BAM input needs HTSlib.
 )");
 }
 
@@ -159,7 +160,7 @@ void resolve_presets(CliArgs& a) {
     if (!a.assay.empty()) {
         AlignConfig align;
         FilterConfig filter;
-        apply_tolc_assay(assay_type(a.assay), align, filter);
+        apply_assay_preset(assay_type(a.assay), align, filter);
         if (!a.span_set) a.align.max_pe_span_bp = align.max_pe_span_bp;
         if (!a.policy_set) a.filter.duplicate_policy = filter.duplicate_policy;
         a.align.dovetail |= align.dovetail;

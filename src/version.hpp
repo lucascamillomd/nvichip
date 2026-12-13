@@ -1,5 +1,5 @@
 #pragma once
 
 namespace nvichip {
-inline constexpr char version[] = "1.1";
+inline constexpr char version[] = "2.0";
 }

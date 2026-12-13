@@ -28,7 +28,7 @@ void test_lag_support() {
 
 int main() {
     test_lag_support();
-    // Reference draws from Tree of Life seeded_random(..., algorithm="selection_sampling").
+    // Reference draws recorded from the Python selection-sampling implementation.
     const std::array<uint64_t, 10> sizes{32, 31, 17, 16, 15, 2026, 1, 1024, 1ull << 32, (1ull << 56) + 799};
     const std::array<uint64_t, 10> diagnostic{17, 12, 16, 2, 9, 988, 0, 178, 3110228632, 71727733119721585};
     const std::array<uint64_t, 10> calling{31, 30, 2, 4, 9, 793, 0, 688, 4092795639, 16370525884060544};

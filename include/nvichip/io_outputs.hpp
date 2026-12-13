@@ -15,7 +15,7 @@ void write_peaks_file(
     const std::string& name_prefix = "peaks", bool trackline = false
 );
 
-// Write tolc-compatible per_peak_counts.tsv
+// Write per_peak_counts.tsv
 void write_per_peak_counts(
     const std::string& path,
     const std::vector<Peak>& peaks,

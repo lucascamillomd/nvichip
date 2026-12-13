@@ -28,7 +28,7 @@ void apply_artefact_mask(
     std::vector<Peak>& removed
 );
 
-// Exact per-peak fragment & duplicate overlap scan + FRiP (matches tolc.preprocessing.peaks.overlap_scan)
+// Exact per-peak fragment & duplicate overlap scan + FRiP
 void count_peak_overlaps(
     const std::vector<AlignedFragment>& calling_fragments,
     const std::vector<ContigInfo>& contigs,

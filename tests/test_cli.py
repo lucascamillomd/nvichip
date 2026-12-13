@@ -22,7 +22,7 @@ def check(binary, work):
     for prefix in ([], ["bowtie2"], ["macs3"]):
         result = subprocess.run([binary, *prefix, "--version"], cwd=work, check=True,
                                 capture_output=True, text=True)
-        assert result.stdout.startswith("nvichip ") and not result.stderr
+        assert result.stdout.startswith("nvichip 2.0") and not result.stderr
 
     def run(*args, expect=None):
         proc = subprocess.run([binary, *args], cwd=work, capture_output=True, text=True)
