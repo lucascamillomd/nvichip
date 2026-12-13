@@ -3,12 +3,29 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 from statistics import median
+import subprocess
+import sys
 import tempfile
+import time
 
 from compare_peaks import interval_jaccard_and_overlap, load_peaks
-from validate_and_bench import NVICHIP_BIN, run_cmd
+
+NVICHIP_BIN = Path(os.getenv("NVICHIP_BIN", Path(__file__).resolve().parent.parent / "build/nvichip"))
+
+
+def run_cmd(cmd, *, cwd=None, check=True):
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    dt = time.perf_counter() - t0
+    if check and res.returncode != 0:
+        print("CMD FAILED:", " ".join(map(str, cmd)), file=sys.stderr)
+        print("STDOUT:", res.stdout[-2000:], file=sys.stderr)
+        print("STDERR:", res.stderr[-2000:], file=sys.stderr)
+        raise RuntimeError(f"Command exited with {res.returncode}")
+    return dt, res.stdout, res.stderr
 
 
 def compare(baseline, candidate, repeats, args, peaks_only=False):

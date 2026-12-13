@@ -7,7 +7,7 @@
 
 namespace nvichip {
 
-// Tree of Life selects rows in coordinate order with Python Random.randrange.
+// Select rows in coordinate order with draws identical to Python's Random.randrange.
 // Use independent streams so the calling cap and SPP cap select different rows.
 enum class SamplingStream { Calling, Diagnostic };
 

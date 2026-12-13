@@ -33,7 +33,7 @@ This paired-end H3K27ac example writes narrow peaks and QC to `acetylation/`.
 
 ```bash
 nvichip run -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz \
-  --mark H3K27ac --very-sensitive -p 14 -o acetylation
+  --very-sensitive -p 14 -o acetylation
 ```
 
 <details>
@@ -41,16 +41,16 @@ nvichip run -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz \
 
 ```bash
 nvichip run -x genome -U chip.fastq.gz --control-u input.fastq.gz \
-  --mark H3K27me3 --peaks-only -o methylation
+  --broad --peaks-only -o methylation
 ```
 
-H3K27me3 selects broad peaks, so this writes only `methylation/peaks.broadPeak`. Use `--broad` to force broad calls for any mark.
+`--broad` calls broad peaks, so this writes only `methylation/peaks.broadPeak`.
 
 Use `--control-1` and `--control-2` for paired controls. For single-end narrow peaks, nvichip estimates fragment length unless you specify `--extsize N` in base pairs.
 
-Paired-end broad calls now use each observed fragment span by default (`--broad-pileup native`). For a comparison with MACS3 BEDPE and an input control, also set `--broad-bg local`. The default broad background remains genome-wide.
+Paired-end broad calls use each observed fragment span by default (`--broad-pileup native`). For a comparison with MACS3 BEDPE and an input control, also set `--broad-bg local`. The default broad background is genome-wide.
 
-To reproduce the earlier paired-end smoothing in `run`, `batch` or `callpeaks`, use `--broad-pileup fixed`. This extends the first mate by 2,000 bp unless you supply `--extsize N`. With native paired spans, `--extsize` does not override the observed fragment and `--shift` must be zero. Single-end broad calls still use fixed extension.
+To smooth paired-end broad calls in `run`, `batch` or `callpeaks`, use `--broad-pileup fixed`. This extends the first mate by 2,000 bp unless you supply `--extsize N`. With native paired spans, `--extsize` does not override the observed fragment and `--shift` must be zero. Single-end broad calls use fixed extension.
 
 </details>
 

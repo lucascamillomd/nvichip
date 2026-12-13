@@ -34,16 +34,16 @@ R"(nvichip | GPU alignment and peak calling for ChIP-seq
 Usage:
   nvichip --version            Print the nvichip version and exit
   nvichip bowtie2 -x INDEX (-U reads.fq.gz | -1 r1.fq.gz -2 r2.fq.gz) [-S out.sam]
-  nvichip macs3 callpeak -t FILE... [-c FILE...] [-f BAM|BAMPE|SAM|BED|BEDPE|CGF|NPZ] [-n NAME]
+  nvichip macs3 callpeak -t FILE... [-c FILE...] [-f BAM|BAMPE|SAM|BED|BEDPE|CGF] [-n NAME]
   nvichip run       [options]   Align FASTQ reads, filter fragments and call peaks
   nvichip batch     [options]   Process multiple libraries with one index load
   nvichip align     [options]   Align and filter reads with optional CGF, SAM or BAM output
   nvichip callpeaks [options]   Call peaks from filtered alignments or fragments
-  nvichip spp       [options]   GPU SPP strand cross-correlation fragment length from .cgf or .npz
+  nvichip spp       [options]   GPU SPP strand cross-correlation fragment length from .cgf
 
 Inputs and outputs
   -x <prefix>               Bowtie2 index prefix (<prefix>.1.bt2 .. .4.bt2)
-  --manifest <file.tsv>     Batch TSV: sample_id, assay, mark, layout(se|pe), r1, r2(-), ctrl_r1(-), ctrl_r2(-), outdir
+  --manifest <file.tsv>     Batch TSV: sample_id, assay, peaks(narrow|broad), layout(se|pe), r1, r2(-), ctrl_r1(-), ctrl_r2(-), outdir
   -U <fq1[,fq2,...]>        Single-end FASTQ / FASTQ.GZ input(s), - for stdin
   -1 <fq1[,...]>            Paired-end Read 1 FASTQ / FASTQ.GZ input(s)
   -2 <fq2[,...]>            Paired-end Read 2 FASTQ / FASTQ.GZ input(s)
@@ -51,7 +51,7 @@ Inputs and outputs
   --control-1 <fq,...>      Optional matched control PE R1 FASTQ(.gz)
   --control-2 <fq,...>      Optional matched control PE R2 FASTQ(.gz)
   -t, --treatment FILE...   Treatment fragments or alignments (callpeak, callpeaks, spp)
-  -f, --format FORMAT       AUTO (default), SAM, BAM, BAMPE, BED, BEDPE, CGF, NPZ. BAMPE uses actual spans.
+  -f, --format FORMAT       AUTO (default), SAM, BAM, BAMPE, BED, BEDPE, CGF. BAMPE uses actual spans.
   -c, --control FILE...     Optional pooled control fragments or alignments
   -o, --outdir <dir>        Output directory (default: .)
   -n, --name <prefix>       Output prefix (NA in callpeak, peaks in run/callpeaks)
@@ -66,9 +66,11 @@ Inputs and outputs
   --rg-id ID --rg TAG:VAL   Read group ID and repeatable extra fields
   --emit-cgf <path>         Save filtered calling fragments to compact .cgf binary
 
-Assay and mark defaults
+Assay defaults
   --assay <name>            chip-seq | cut-and-run | cut-and-tag | mint-chip
-  --mark <histone>          e.g. H3K27ac, H3K4me3 (narrow); H3K27me3, H3K9me3, H3K36me3, H3K4me1 (broad)
+                            chip-seq, mint-chip: 500 bp span, no dovetail, remove duplicates
+                            cut-and-run: 1000 bp span and dovetail (tethered cleavage), remove duplicates
+                            cut-and-tag: as cut-and-run, keep and mark duplicates (Tn5 bias, low input)
 
 Alignment options
   --very-fast | --fast | --sensitive (default) | --very-sensitive
@@ -102,9 +104,9 @@ Filtering and duplicate selection
   --seed <int>              Seed for the calling and SPP sampling streams (default: 42)
 
 Peak calling options
-  --paired                  Treat .cgf/.npz input in `callpeaks` as paired-end
+  --paired                  Treat SAM/BAM input in `callpeaks` as paired-end (BAMPE)
   -g, --gsize N|hs|mm|ce|dm         Effective genome size (default: auto ACGT bases on calling contigs)
-  -q, --qvalue <float>      FDR cutoff (callpeak defaults to 0.05, run and callpeaks to 0.01)
+  -q, --qvalue <float>      FDR cutoff (callpeak defaults to 0.05, run, batch and callpeaks to 0.01)
   -p, --pvalue FLOAT        Use unadjusted p-values (short -p only for peak commands)
   --keep-dup all|auto|N     Limit identical tags or templates after pooling
   --fe-cutoff FLOAT         Minimum fold enrichment (default 1)
@@ -114,7 +116,8 @@ Peak calling options
   --scale-to small|large    Scale to smaller or larger library (--to-large selects large)
   --verbose 0..3            Suppress callpeak summary at levels 0 and 1
   --nomodel                 Use --extsize or 200 bp for single-end callpeak
-  --broad                   Enable broad domain calling
+  --broad                   Call broad peaks. In run, batch and callpeaks: genome background,
+                            cutoff 0.10, 2 kb extension. In callpeak: local background
   --broad-cutoff <float>    Level-2 broad q-value cutoff (default: 0.10)
   --broad-pileup <mode>     Paired broad peaks: native (default) | fixed (extend mate 1)
   --broad-bg <mode>         genome (--nolambda, default) | local
@@ -133,7 +136,8 @@ Peak calling options
 Narrow SE FASTQ runs recheck near-tied estimates on all reads after a 15M sample.
 Use nvichip -x ... or nvichip callpeak ... as shorthand. callpeak uses MACS-style
 output names, local background, --keep-dup 1, and native spans for broad BAMPE.
-run and callpeaks retain Tree of Life defaults. SAM/BAM input needs HTSlib.
+run, batch and callpeaks call at q <= 0.01, a stricter cutoff for calling directly
+from FASTQ; callpeak matches MACS3 at q <= 0.05. SAM/BAM input needs HTSlib.
 )");
 }
 
@@ -160,14 +164,14 @@ void resolve_presets(CliArgs& a) {
     if (!a.assay.empty()) {
         AlignConfig align;
         FilterConfig filter;
-        apply_tolc_assay(assay_type(a.assay), align, filter);
+        apply_assay_preset(assay_type(a.assay), align, filter);
         if (!a.span_set) a.align.max_pe_span_bp = align.max_pe_span_bp;
         if (!a.policy_set) a.filter.duplicate_policy = filter.duplicate_policy;
         a.align.dovetail |= align.dovetail;
     }
     if (a.align.min_pe_span_bp < 0 || a.align.min_pe_span_bp > a.align.max_pe_span_bp ||
         a.align.max_pe_span_bp > 1000000) throw std::runtime_error("Invalid -I or -X fragment limits");
-    if (a.force_broad || is_tolc_broad_mark(a.mark)) {
+    if (a.force_broad) {
         a.peak.mark_class = MarkClass::Broad;
         if (a.peak.extsize) a.peak.broad_extension_bp = a.peak.extsize;
         if (a.peak.qvalue > a.peak.broad_cutoff)
@@ -254,7 +258,6 @@ CliArgs parse_cli(int argc, char** argv) {
         };
         if (arg == "-h" || arg == "--help") { print_usage(); std::exit(0); }
         else if (arg == "--assay") a.assay = need("--assay");
-        else if (arg == "--mark") a.mark = need("--mark");
         else if (arg == "-x") a.index_prefix = need("-x");
         else if (arg == "--peaks-only" || arg == "--peak-only") {
             if (!calling && a.subcmd != "run" && a.subcmd != "batch")
@@ -280,7 +283,7 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (arg == "-c" || arg == "--control") pool(a.control_files);
         else if (arg == "-f" || arg == "--format") {
             a.format = need("--format");
-            if (a.format != "CGF" && a.format != "NPZ" && a.format != "BAM" && a.format != "BAMPE" &&
+            if (a.format != "CGF" && a.format != "BAM" && a.format != "BAMPE" &&
                 a.format != "BED" && a.format != "BEDPE" && a.format != "SAM" && a.format != "AUTO") throw std::runtime_error("Unsupported format: " + a.format);
             if (!calling && a.subcmd != "spp") throw std::runtime_error("Alignment reads must be Phred+33 FASTQ");
         }
@@ -604,8 +607,8 @@ CliArgs parse_cli(int argc, char** argv) {
         throw std::runtime_error("--ratio requires a control");
     if (ctrl_reads && a.subcmd != "run")
         throw std::runtime_error("Control FASTQ options require run");
-    if (a.subcmd == "batch" && (!a.se_files.empty() || a.align.paired || !a.assay.empty() || !a.mark.empty()))
-        throw std::runtime_error("Provide reads, assay and mark in the batch manifest");
+    if (a.subcmd == "batch" && (!a.se_files.empty() || a.align.paired || !a.assay.empty() || a.force_broad))
+        throw std::runtime_error("Provide reads, assay and peak type in the batch manifest");
     return a;
 }
 

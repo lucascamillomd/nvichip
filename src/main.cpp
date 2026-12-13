@@ -32,7 +32,7 @@ using namespace nvichip;
 namespace {
 
 int run_spp_subcmd(CliArgs& a) {
-    if (a.treat_files.empty()) throw std::runtime_error("spp requires -t <file.cgf|file.npz>");
+    if (a.treat_files.empty()) throw std::runtime_error("spp requires -t <file.cgf>");
     std::vector<AlignedFragment> frags;
     std::vector<ContigInfo> contigs;
     bool paired = false;
@@ -333,12 +333,14 @@ std::vector<CliArgs> read_manifest(const CliArgs& base) {
         if (cols[0] == "sample_id") continue;
         try {
             if (cols.size() < 6 || cols.size() > 9 || cols[0].empty() || cols[2].empty())
-                throw std::runtime_error("Expected 6 to 9 tab-separated fields including sample ID and mark");
+                throw std::runtime_error("Expected 6 to 9 tab-separated fields including sample ID and peak type");
             cols.resize(9);
             auto a = base;
             a.align.sample_id = cols[0];
             a.assay = cols[1];
-            a.mark = cols[2];
+            if (cols[2] != "narrow" && cols[2] != "broad")
+                throw std::runtime_error("Peak type must be narrow or broad");
+            a.force_broad = cols[2] == "broad";
             if (a.assay.empty()) throw std::runtime_error("Missing assay");
             resolve_presets(a);
             a.align.paired = cols[3] == "pe" || cols[3] == "paired";

@@ -1,7 +1,7 @@
 """GPU alignment regression cases using a tiny deterministic Bowtie2 index.
 
 Run with python tests/align_regression.py when bowtie2-build is on PATH.
-Alternatively pass --docker-image tolc/bowtie2:2.5.5-v256 to use a local image.
+Alternatively pass --docker-image <bowtie2-image> to use a local Bowtie2 image.
 """
 
 import argparse
@@ -577,14 +577,14 @@ def test_align(binary, docker_image, work):
     # overrides must take precedence in either order and survive both rows.
     (work / "se.fq.gz").write_bytes(gzip.compress((work / "se.fq").read_bytes()))
     (work / "manifest.tsv").write_text(
-        "single\tcut-and-tag\tH3K27me3\tse\tse.fq.gz\t-\n"
-        "pair\tchip-seq\tH3K4me3\tpe\tr1.fq\tr2.fq\n"
+        "single\tcut-and-tag\tbroad\tse\tse.fq.gz\t-\n"
+        "pair\tchip-seq\tnarrow\tpe\tr1.fq\tr2.fq\n"
     )
     flags = ["--extsize", "100", "--duplicate-policy", "remove", "-X", "2000"]
     subprocess.run([binary, "batch", "-x", "ref", "--manifest", "manifest.tsv", "-o", "batch",
                     *flags], cwd=work, check=True)
     subprocess.run([binary, "run", "-x", "ref", "-U", "se.fq", "-o", "single", *flags,
-                    "--assay", "cut-and-tag", "--mark", "H3K27me3"], cwd=work, check=True)
+                    "--assay", "cut-and-tag", "--broad"], cwd=work, check=True)
     single = json.loads((work / "batch/single/metrics.json").read_text())
     paired = json.loads((work / "batch/pair/metrics.json").read_text())
     assert single["duplicate_policy"] == "remove" and single["peaks"]["d_used"] == 100

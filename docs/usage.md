@@ -30,7 +30,7 @@ The build uses `pkg-config` to find HTSlib and libdeflate. HTSlib enables SAM an
 | `callpeaks` | Filtered fragments to peaks with the same defaults as `run` | Unadjusted p-value or false discovery rate cutoff |
 | `spp` | Single-end fragments to strand correlation and fragment length estimates | Use `-t` for input |
 
-The default q-value cutoff is **0.05** for `macs3 callpeak` and its alias `callpeak`. It is **0.01** for `run`, `batch` and `callpeaks`. To reproduce an earlier `callpeak` run that used the old default, pass `-q 0.01`. For `run` and `batch`, use `--pvalue` for an unadjusted p-value. The default `--seed` is 42.
+The default q-value cutoff is **0.05** for `macs3 callpeak` and its alias `callpeak`. It is **0.01** for `run`, `batch` and `callpeaks`, a stricter cutoff for calling directly from FASTQ. For `run` and `batch`, use `--pvalue` for an unadjusted p-value. The default `--seed` is 42.
 
 ## Align reads
 
@@ -70,11 +70,13 @@ For FASTQ runs, the default minimum mapping quality is 30 on both mates. `--call
 | `cut-and-run` | 1,000 bp | Allow | Remove |
 | `cut-and-tag` | 1,000 bp | Allow | Retain and mark |
 
+ChIP-seq and Mint-ChIP fragments come from sonication and fit within 500 bp, so mates should not overhang. CUT&RUN and CUT&Tag cleave at a tethered enzyme, which yields longer fragments and mates that overhang each other. CUT&Tag keeps and marks duplicates because many are genuine, given Tn5 insertion bias and low input.
+
 Duplicate selection groups single reads by strand and 5' coordinate and pairs by both 5' coordinates, regardless of mate order. The highest sum of Phred scores of at least 15 wins. Input order breaks ties. `--usable-cap` samples the filtered library.
 
 - Narrow peaks use the paired fragment length or an estimated single-end extension. For dovetail pairs, the pileup uses the distance between aligned 5' ends. Overlap counts use the outer alignment span.
-- `--broad` selects broad peaks. The marks H3K27me3, H3K36me3, H3K4me1, H3K79me2, H3K79me3, H3K9me1, H3K9me2, H3K9me3, H4K16ac and H4K20me1 select this mode automatically. The `run` defaults are genome-wide background and a second cutoff of 0.10. Use `--broad-bg local` for local background.
-- Starting in 1.1, paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize 2000` alone leaves this mode active. To reproduce 1.0 in `run`, `batch` or `callpeaks`, use `--broad-pileup fixed --extsize 2000` to extend mate 1. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans.
+- `--broad` selects broad peaks. The defaults for `run`, `batch` and `callpeaks` are genome-wide background, a second cutoff of 0.10 and a 2,000 bp extension for fixed pileups. Use `--broad-bg local` for local background.
+- Paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize` alone leaves this mode active. In `run`, `batch` or `callpeaks`, use `--broad-pileup fixed` to extend mate 1 instead. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans.
 - Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. See [length selection](../BENCHMARKS.md#single-end-fragment-length). Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
 
 ### Refine paired-end peaks
@@ -119,19 +121,18 @@ BED input uses zero-based, half-open intervals. Column six gives the strand and 
 nvichip align -x genome -U chip.fastq.gz --emit-cgf chip.cgf -o filtered
 nvichip callpeaks -t chip.cgf -g mm -o recalled
 nvichip spp -t chip.cgf
-nvichip callpeaks -t calling.npz --paired -g mm -o paired
 ```
 
-CGF stores the read layout. For paired Tree of Life NPZ input, pass `--paired`. The [preset helper](../scripts/tolc_preset.py) reads local reference metadata and prints a command. Use `--tolc-fragment-length` with a recorded single-end fragment length file to reproduce a library's setting.
+CGF stores the read layout.
 
 ## Batch runs
 
 Use `batch` to load the index once for multiple libraries. Save this example as a tab-separated `manifest.tsv`. Use `-` for a missing field.
 
 ```text
-sample_id	assay	mark	layout	r1	r2	ctrl_r1	ctrl_r2
-ac	chip-seq	H3K27ac	pe	chip_R1.fastq.gz	chip_R2.fastq.gz	-	-
-me	chip-seq	H3K27me3	se	chip.fastq.gz	-	input.fastq.gz	-
+sample_id	assay	peaks	layout	r1	r2	ctrl_r1	ctrl_r2
+ac	chip-seq	narrow	pe	chip_R1.fastq.gz	chip_R2.fastq.gz	-	-
+me	chip-seq	broad	se	chip.fastq.gz	-	input.fastq.gz	-
 ```
 
 ```bash

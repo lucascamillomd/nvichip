@@ -308,7 +308,7 @@ struct Library {
             ++r.count;
             tags.push_back(tag);
         }
-        // Filtered and NPZ inputs are already grouped, even when contig
+        // Filtered CGF inputs are already grouped, even when contig
         // names are not lexicographically ordered.
         if (!ordered)
             std::sort(tags.begin(), tags.end(), [](const Tag& a, const Tag& b) { return a.tid < b.tid; });

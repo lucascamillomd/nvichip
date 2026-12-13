@@ -4,7 +4,7 @@
 
 namespace nvichip {
 
-// The caller accepts prefiltered CGF/NPZ fragments and alignment records.
+// The caller accepts prefiltered CGF fragments and alignment records.
 // In AUTO mode a CGF header is authoritative. SAM/BAM use single tags
 // unless the caller explicitly requests paired fragments.
 void load_peak_input(const std::vector<std::string>& files, const std::string& format,

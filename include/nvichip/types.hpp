@@ -7,7 +7,7 @@
 
 namespace nvichip {
 
-// Fragment bitflags matching tree-of-life-clock (tolc.preprocessing.fragments)
+// Fragment bitflags stored with each retained fragment
 constexpr uint8_t FRAG_REVERSE    = 1u << 0; // SE read strand or PE read 1 strand is '-'
 constexpr uint8_t FRAG_DUPLICATE  = 1u << 1; // Marked PCR/optical duplicate
 constexpr uint8_t FRAG_QCFAIL     = 1u << 2; // QC-fail record
@@ -38,7 +38,7 @@ enum class MarkClass {
 };
 
 enum class BroadBackground {
-    Genome, // --nolambda (tolc default for broad histone marks)
+    Genome, // --nolambda (default for broad peaks)
     Local   // MACS3 local lambda
 };
 
@@ -62,7 +62,7 @@ struct AlignConfig {
     AlignPreset preset = AlignPreset::Sensitive;
     AlignMode mode = AlignMode::EndToEnd;
 
-    // Pairing settings (--fr orientation throughout, matching tolc)
+    // Pairing settings (--fr orientation throughout)
     bool paired = false;
     int32_t min_pe_span_bp = 0;
     int32_t max_pe_span_bp = 500;   // 500 for ChIP-seq/Mint-ChIP, 1000 for CUT&RUN/CUT&Tag
@@ -163,7 +163,7 @@ struct FilterConfig {
     int32_t min_mapq = 30;
     bool require_both_mates = true;
     DuplicatePolicy duplicate_policy = DuplicatePolicy::Remove;
-    int64_t usable_cap = -1; // -1 = no cap (tolc default: null)
+    int64_t usable_cap = -1; // -1 = no cap (default)
     uint64_t seed = 42;
     std::vector<std::string> calling_contigs; // empty = all contigs
 };
@@ -328,8 +328,11 @@ struct PeakCallStats {
     double elapsed_s = 0.0;
 };
 
-// Apply tree-of-life-clock assay & histone mark presets
-inline void apply_tolc_assay(AssayType assay, AlignConfig& align, FilterConfig& filter) {
+// Per-assay alignment and duplicate presets.
+// ChIP-seq and Mint-ChIP: sonicated fragments fit within 500 bp and mates should not overhang.
+// CUT&RUN and CUT&Tag: tethered cleavage yields longer fragments and mate overhang (dovetail).
+// CUT&Tag: duplicates are often genuine given Tn5 insertion bias and low input, so keep and mark them.
+inline void apply_assay_preset(AssayType assay, AlignConfig& align, FilterConfig& filter) {
     switch (assay) {
         case AssayType::ChipSeq:
         case AssayType::MintChip:
@@ -355,32 +358,6 @@ inline void apply_tolc_assay(AssayType assay, AlignConfig& align, FilterConfig& 
             break;
         case AssayType::Custom:
             break;
-    }
-}
-
-inline bool is_tolc_broad_mark(const std::string& mark) {
-    static const char* kBroad[] = {
-        "H3K27me3", "H3K36me3", "H3K4me1", "H3K79me2", "H3K79me3",
-        "H3K9me1", "H3K9me2", "H3K9me3", "H4K16ac", "H4K20me1"
-    };
-    for (const char* b : kBroad) {
-        if (mark == b) return true;
-    }
-    return false;
-}
-
-inline void apply_tolc_mark(const std::string& mark, PeakConfig& peak) {
-    if (is_tolc_broad_mark(mark)) {
-        peak.mark_class = MarkClass::Broad;
-        peak.qvalue = 0.01;
-        peak.broad_cutoff = 0.10;
-        peak.broad_background = BroadBackground::Genome;
-        peak.broad_extension_bp = 2000;
-        peak.nolambda = true;
-    } else {
-        peak.mark_class = MarkClass::Narrow;
-        peak.qvalue = 0.01;
-        peak.nolambda = false;
     }
 }
 

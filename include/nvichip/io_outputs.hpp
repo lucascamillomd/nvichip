@@ -15,7 +15,7 @@ void write_peaks_file(
     const std::string& name_prefix = "peaks", bool trackline = false
 );
 
-// Write tolc-compatible per_peak_counts.tsv
+// Write per_peak_counts.tsv
 void write_per_peak_counts(
     const std::string& path,
     const std::vector<Peak>& peaks,
@@ -49,13 +49,6 @@ void read_fragments_bin(
     std::vector<AlignedFragment>& frags,
     std::vector<ContigInfo>& contigs,
     bool& paired
-);
-
-// Read Tree of Life calling.npz and fragments.npz files with zlib.
-void read_tolc_npz(
-    const std::string& path,
-    std::vector<AlignedFragment>& frags,
-    std::vector<ContigInfo>& contigs
 );
 
 } // namespace nvichip
