@@ -43,7 +43,7 @@ Usage:
 
 Inputs and outputs
   -x <prefix>               Bowtie2 index prefix (<prefix>.1.bt2 .. .4.bt2)
-  --manifest <file.tsv>     Batch TSV: sample_id, assay, mark, layout(se|pe), r1, r2(-), ctrl_r1(-), ctrl_r2(-), outdir
+  --manifest <file.tsv>     Batch TSV: sample_id, assay, peaks(narrow|broad), layout(se|pe), r1, r2(-), ctrl_r1(-), ctrl_r2(-), outdir
   -U <fq1[,fq2,...]>        Single-end FASTQ / FASTQ.GZ input(s), - for stdin
   -1 <fq1[,...]>            Paired-end Read 1 FASTQ / FASTQ.GZ input(s)
   -2 <fq2[,...]>            Paired-end Read 2 FASTQ / FASTQ.GZ input(s)
@@ -66,9 +66,8 @@ Inputs and outputs
   --rg-id ID --rg TAG:VAL   Read group ID and repeatable extra fields
   --emit-cgf <path>         Save filtered calling fragments to compact .cgf binary
 
-Assay and mark defaults
+Assay defaults
   --assay <name>            chip-seq | cut-and-run | cut-and-tag | mint-chip
-  --mark <histone>          e.g. H3K27ac, H3K4me3 (narrow); H3K27me3, H3K9me3, H3K36me3, H3K4me1 (broad)
 
 Alignment options
   --very-fast | --fast | --sensitive (default) | --very-sensitive
@@ -114,7 +113,7 @@ Peak calling options
   --scale-to small|large    Scale to smaller or larger library (--to-large selects large)
   --verbose 0..3            Suppress callpeak summary at levels 0 and 1
   --nomodel                 Use --extsize or 200 bp for single-end callpeak
-  --broad                   Enable broad domain calling
+  --broad                   Call broad peaks (genome background, cutoff 0.10, 2 kb extension)
   --broad-cutoff <float>    Level-2 broad q-value cutoff (default: 0.10)
   --broad-pileup <mode>     Paired broad peaks: native (default) | fixed (extend mate 1)
   --broad-bg <mode>         genome (--nolambda, default) | local
@@ -167,7 +166,7 @@ void resolve_presets(CliArgs& a) {
     }
     if (a.align.min_pe_span_bp < 0 || a.align.min_pe_span_bp > a.align.max_pe_span_bp ||
         a.align.max_pe_span_bp > 1000000) throw std::runtime_error("Invalid -I or -X fragment limits");
-    if (a.force_broad || is_tolc_broad_mark(a.mark)) {
+    if (a.force_broad) {
         a.peak.mark_class = MarkClass::Broad;
         if (a.peak.extsize) a.peak.broad_extension_bp = a.peak.extsize;
         if (a.peak.qvalue > a.peak.broad_cutoff)
@@ -254,7 +253,6 @@ CliArgs parse_cli(int argc, char** argv) {
         };
         if (arg == "-h" || arg == "--help") { print_usage(); std::exit(0); }
         else if (arg == "--assay") a.assay = need("--assay");
-        else if (arg == "--mark") a.mark = need("--mark");
         else if (arg == "-x") a.index_prefix = need("-x");
         else if (arg == "--peaks-only" || arg == "--peak-only") {
             if (!calling && a.subcmd != "run" && a.subcmd != "batch")
@@ -604,8 +602,8 @@ CliArgs parse_cli(int argc, char** argv) {
         throw std::runtime_error("--ratio requires a control");
     if (ctrl_reads && a.subcmd != "run")
         throw std::runtime_error("Control FASTQ options require run");
-    if (a.subcmd == "batch" && (!a.se_files.empty() || a.align.paired || !a.assay.empty() || !a.mark.empty()))
-        throw std::runtime_error("Provide reads, assay and mark in the batch manifest");
+    if (a.subcmd == "batch" && (!a.se_files.empty() || a.align.paired || !a.assay.empty() || a.force_broad))
+        throw std::runtime_error("Provide reads, assay and peak type in the batch manifest");
     return a;
 }
 

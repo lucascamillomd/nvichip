@@ -358,30 +358,4 @@ inline void apply_tolc_assay(AssayType assay, AlignConfig& align, FilterConfig& 
     }
 }
 
-inline bool is_tolc_broad_mark(const std::string& mark) {
-    static const char* kBroad[] = {
-        "H3K27me3", "H3K36me3", "H3K4me1", "H3K79me2", "H3K79me3",
-        "H3K9me1", "H3K9me2", "H3K9me3", "H4K16ac", "H4K20me1"
-    };
-    for (const char* b : kBroad) {
-        if (mark == b) return true;
-    }
-    return false;
-}
-
-inline void apply_tolc_mark(const std::string& mark, PeakConfig& peak) {
-    if (is_tolc_broad_mark(mark)) {
-        peak.mark_class = MarkClass::Broad;
-        peak.qvalue = 0.01;
-        peak.broad_cutoff = 0.10;
-        peak.broad_background = BroadBackground::Genome;
-        peak.broad_extension_bp = 2000;
-        peak.nolambda = true;
-    } else {
-        peak.mark_class = MarkClass::Narrow;
-        peak.qvalue = 0.01;
-        peak.nolambda = false;
-    }
-}
-
 } // namespace nvichip

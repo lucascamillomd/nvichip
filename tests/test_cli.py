@@ -73,8 +73,8 @@ def check(binary, work):
     run("callpeak", "-t", summits, "-f", "BED", "-n", "old", "--peaks-only", "--nomodel")
     assert summits.read_text() == original
     (work / "collision.tsv").write_text(
-        "one\tchip-seq\tH3K27ac\tse\tinput.fq\t-\n"
-        "two\tchip-seq\tH3K27ac\tse\tone/peaks.narrowPeak\t-\n"
+        "one\tchip-seq\tnarrow\tse\tinput.fq\t-\n"
+        "two\tchip-seq\tnarrow\tse\tone/peaks.narrowPeak\t-\n"
     )
     run("batch", "-xidx", "--manifest", "collision.tsv", expect="overwrite an input FASTQ")
     run("bowtie2", "-xidx", "-Uone", "--nofw", "--norc", expect="Cannot combine")
@@ -193,7 +193,7 @@ def check(binary, work):
     write_npz(work / "short.npz", bad_shape=True)
     (work / "broken.cgf").write_bytes((work / "reads.cgf").read_bytes()[:-1])
     (work / "empty.npz").write_bytes(b"PK")
-    (work / "bad.tsv").write_text("sample\tchip-seq\tH3K27ac\ttypo\tr1\t-\n")
+    (work / "bad.tsv").write_text("sample\tchip-seq\tnarrow\ttypo\tr1\t-\n")
 
     run("bowtie2", "-x", "idx", "-1", "-", "-2", "-", expect="stdin")
     (work / "protect.fq").write_text("@r\nACGT\n+\nIIII\n")
@@ -203,6 +203,12 @@ def check(binary, work):
     run("run", "-1", "one", "-2", "two", "--control-1", "ctrl", "-x", "idx", expect="paired controls")
     run("run", "-x", "idx", "-U", "a", "--min-mapq", "30bad", expect="Invalid value")
     run("batch", "-x", "idx", "--manifest", "bad.tsv", expect="Manifest line 1")
+    run("callpeaks", "-t", "reads.cgf", "--mark", "H3K27me3", expect="Unknown argument: --mark")
+    (work / "oldmark.tsv").write_text("s\tchip-seq\tH3K27me3\tse\tr1\t-\n")
+    run("batch", "-x", "idx", "--manifest", "oldmark.tsv", expect="Manifest line 1")
+    run("batch", "-x", "idx", "--manifest", "oldmark.tsv", expect="narrow or broad")
+    (work / "ok.tsv").write_text("s\tchip-seq\tbroad\tse\tr1\t-\n")
+    run("batch", "-x", "idx", "--manifest", "ok.tsv", "--broad", expect="peak type in the batch manifest")
     run("callpeaks", "-t", "reads.cgf", "-q", "nan", expect="cutoffs")
     run("callpeaks", "-t", "reads.cgf", "--paired", expect="conflicts")
     run("callpeaks", "-t", "reads.cgf", "-U", "a", expect="FASTQ")
@@ -251,7 +257,7 @@ def check(binary, work):
     assert "median_span_bp" not in json.loads((work / "empty/metrics.json").read_text())["peaks"]
     for label, flags, expected in (
         ("default", ["--broad"], 50),
-        ("native", ["--mark", "H3K27me3", "--broad-pileup", "native"], 50),
+        ("native", ["--broad", "--broad-pileup", "native"], 50),
         ("fixed", ["--broad-pileup", "fixed", "--broad"], 2000),
         ("custom", ["--broad", "--extsize", "130", "--broad-pileup", "fixed"], 130),
     ):
@@ -281,10 +287,10 @@ def check(binary, work):
     run("callpeaks", "-t", "reads.npz", "--mask", "bad.bed", expect="Invalid BED interval")
     (work / "mask.bed.gz").write_bytes(gzip.compress(
         b"#mask\ntrack name=mask\nb\t11\t12\t" + b"n" * 9000 + b"\na\t150\t151"))
-    run("callpeaks", "-t", "reads.npz", "--mark", "H3K9me3", "--extsize", "100",
+    run("callpeaks", "-t", "reads.npz", "--broad", "--extsize", "100",
         "--mask", "mask.bed.gz", "-o", "masked")
     assert not peaks("masked") and (work / "masked/masked_peaks.broadPeak").read_text() == peaks("npz")
-    run("callpeaks", "-t", "reads.npz", "--mark", "H3K9me3", "--extsize", "100", "-o", "masked")
+    run("callpeaks", "-t", "reads.npz", "--broad", "--extsize", "100", "-o", "masked")
     assert peaks("masked") == peaks("npz") and not (work / "masked/masked_peaks.broadPeak").read_text()
 
 

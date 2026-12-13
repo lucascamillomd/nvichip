@@ -27,7 +27,7 @@ struct CliArgs {
     bool no_spp = false;
     bool explicit_spp_cap = false;
     int32_t frip_extsize = 0;
-    std::string assay, mark;
+    std::string assay;
     bool span_set = false, policy_set = false, force_broad = false;
 
     AlignConfig align;
