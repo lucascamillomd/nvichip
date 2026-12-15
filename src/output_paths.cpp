@@ -9,6 +9,16 @@
 namespace nvichip {
 namespace fs = std::filesystem;
 
+std::optional<FastpOptions> fastp_options(const CliArgs& a, bool control) {
+    auto options = a.fastp;
+    if (options) {
+        const fs::path dir(a.outdir);
+        options->report = dir / (control ? "control.fastp.json" : "fastp.json");
+        options->html = dir / (control ? "control.fastp.html" : "fastp.html");
+    }
+    return options;
+}
+
 OutputPaths::OutputPaths(const CliArgs& a) {
     if (a.align.sam_only) return;
     const fs::path dir(a.outdir);
@@ -60,6 +70,7 @@ void check_output_paths(std::span<const CliArgs> libraries) {
     }
     if (libraries.empty()) return;
     const auto& base = libraries.front();
+    if (base.fastp) input(base.fastp->executable, "the fastp executable");
     input(base.manifest_path, "the batch manifest");
     input(base.peak.mask_bed_path, "the mask");
     for (const auto& path : base.contig_files) input(path, "a calling contig list");
@@ -77,6 +88,13 @@ void check_output_paths(std::span<const CliArgs> libraries) {
     };
     for (const auto& a : libraries) {
         const OutputPaths reports(a);
+        for (bool control : {false, true}) {
+            if (control && a.ctrl_se.empty() && a.ctrl_r1.empty()) continue;
+            if (auto opt = fastp_options(a, control)) {
+                output(opt->report, "a fastp report");
+                output(opt->html, "a fastp report");
+            }
+        }
         for (const auto& path : {reports.peaks, reports.masked, reports.counts, reports.summits, reports.metrics})
             output(path, "a pipeline output");
         if (a.align.emit_sam && a.align.sam_path != "-") output(a.align.sam_path, "an alignment export");

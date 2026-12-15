@@ -69,6 +69,22 @@ def check(binary, work):
     run("bowtie2", "-xidx", "-Uone", "-5", "-1", expect="Invalid value")
     run("bowtie2", "-xidx", "-Uone", "--peaks-only", expect="peak command")
     run("align", "-xidx", "-1a", "-2b", "--refine-peaks", expect="requires run or batch")
+    run("align", "-xidx", "-Uone", "--fastp", "fastp", expect="requires run or batch")
+    run("run", "-xidx", "-Uone", "--fastp-poly-g", "on", expect="require --fastp")
+    run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-poly-g", "no", expect="auto, on or off")
+    run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-front1", "0", expect="Mint-ChIP")
+    run("run", "-xidx", "-1a", "-2b", "--fastp", "fastp", "--assay", "mint-chip", expect="--fastp-front2")
+    run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-adapter2", "ACTG", expect="paired reads")
+    run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-adapter", "AGATN", expect="Invalid adapter")
+    run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-length", "0", expect="Invalid --fastp-length")
+    for extra in (["-u2"], ["-s2"], ["--phred64"], ["-51"], ["--peaks-only"]):
+        run("run", "-xidx", "-Uone", "--fastp", "fastp", *extra, expect="full Phred+33")
+    for path in ("-", "a,b"):
+        run("run", "-xidx", "-U", path, "--fastp", "fastp", expect="one regular FASTQ")
+    (work / "fastp.json").write_text("protected")
+    run("run", "-xidx", "-1fastp.json", "-2fastp.json", "--fastp", "fastp", expect="distinct R1 and R2")
+    run("run", "-xidx", "-Ufastp.json", "--fastp", "fastp", expect="overwrite an input FASTQ")
+    assert (work / "fastp.json").read_text() == "protected"
     run("run", "-xidx", "-Uone", "--refine-peaks", expect="paired-end")
     for value in ("gpu", "all", "bad", ""):
         run("run", "-xidx", "-1a", "-2b", f"--refine-peaks={value}", expect="Unexpected value for --refine-peaks")

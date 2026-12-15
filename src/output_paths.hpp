@@ -15,5 +15,6 @@ struct OutputPaths {
 };
 
 void check_output_paths(std::span<const CliArgs> libraries);
+std::optional<FastpOptions> fastp_options(const CliArgs& args, bool control);
 
 } // namespace nvichip

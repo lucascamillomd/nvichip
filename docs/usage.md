@@ -12,7 +12,7 @@ You need a CUDA Toolkit with CUB, a C++20 compiler with OpenMP, Make, zlib and O
 | Choose an installation directory | `make -j4 install PREFIX=/path/to/prefix` |
 | Set the CUDA Toolkit path | `make -j4 CUDA_HOME=/usr/local/cuda` |
 | Target a GPU with compute capability 8.9 | `make -j4 CUDA_ARCH=89` |
-| Disable both optional libraries | `make -j4 BUILD_DIR=build/minimal HTS_PREFIX= LIBDEFLATE_PREFIX=` |
+| Disable HTSlib and libdeflate | `make -j4 BUILD_DIR=build/minimal HTS_PREFIX= LIBDEFLATE_PREFIX=` |
 
 The default build targets GPUs visible to `nvcc`. Set `CUDA_ARCH` when building on a host without the target GPU. Use a new `BUILD_DIR` when changing compiler options or dependencies.
 
@@ -78,6 +78,35 @@ Duplicate selection groups single reads by strand and 5' coordinate and pairs by
 - `--broad` selects broad peaks. The defaults for `run`, `batch` and `callpeaks` are genome-wide background, a second cutoff of 0.10 and a 2,000 bp extension for fixed pileups. Use `--broad-bg local` for local background.
 - Paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize` alone leaves this mode active. In `run`, `batch` or `callpeaks`, use `--broad-pileup fixed` to extend mate 1 instead. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans.
 - Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. See [length selection](../BENCHMARKS.md#single-end-fragment-length). Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
+
+### Trim raw reads
+
+Use `--fastp EXE` only for raw input. Without it, nvichip consumes the supplied reads directly. Install the nlohmann JSON headers (`nlohmann-json3-dev` on Ubuntu) before building in a fresh directory. Supply a separate trusted fastp 1.3.6 executable at runtime. nvichip checks the version in the report. The integration uses Linux pipes, `memfd_create` and `/proc/self/fd`. It also works on WSL 2.
+
+```bash
+make -j2 BUILD_DIR=build/trim
+build/trim/nvichip run -x genome -1 raw_R1.fq.gz -2 raw_R2.fq.gz \
+  --fastp /path/to/fastp --assay chip-seq --fastp-poly-g off -o paired
+build/trim/nvichip run -x genome -U raw.fq.gz --fastp fastp \
+  --assay cut-and-run --fastp-adapter none -o single
+```
+
+fastp runs on the CPU with eight workers, a quality threshold of Phred 15, at most 40% unqualified bases and at most five Ns. The worker count affects the paired insert-size estimate. `-p` controls nvichip threads separately. Budget CPU time for both programs and a concurrent validation pass over the raw files. Validation checks all records, including discarded mates. The GPU aligns the retained reads as they arrive.
+
+| Setting | Behavior |
+|---|---|
+| `--fastp-length N` | Default 35 bases, or 20 for CUT&RUN and CUT&Tag |
+| `--fastp-adapter auto` | Default single-end detection or paired detection with `--detect_adapter_for_pe` |
+| `--fastp-adapter none` | Disable adapter trimming |
+| `--fastp-adapter SEQ` | Explicit uppercase ACGT sequence. Optionally add `--fastp-adapter2 SEQ` for R2 |
+| `--fastp-poly-g auto` | Default decision from the instrument header. Use `on` or `off` to force a policy |
+| `--fastp-front1 N --fastp-front2 N` | Required only for paired Mint-ChIP. Supply both prefix lengths, including any zero |
+
+Use one regular, four-line Phred+33 FASTQ or FASTQ.gz per mate, with reads up to 512 bases. `-U` always means single-end. Prepare split runs, interleaved input, barcode extraction and other protocols separately with fastp, then omit `--fastp`. Streaming is incompatible with stdin, additional trimming, skipping, read limits, peak refinement and `--peaks-only`.
+
+Controls must also be raw and share the treatment's trim settings. A batch uses the same flags for all rows, with length defaults resolved per assay. Run separate commands when settings differ. For each library, nvichip writes `fastp.html` and `fastp.json`, with a `control.` prefix for control reports. The JSON keeps fastp's fields and adds `singletons_discarded`. The command records ephemeral file descriptors. Only intact pairs enter alignment. No trimmed FASTQ is saved. Check the exit status before using any output.
+
+The eight-worker fastp duplication estimate can vary between independent runs on identical inputs. The JSON preserves the value fastp reported. nvichip calculates its own duplicate count from aligned fragments. To run the optional regression tests, put fastp 1.3.6 and `bowtie2-build` on `PATH` and run `python3 tests/test_fastp.py --binary build/trim/nvichip`.
 
 ### Refine paired-end peaks
 

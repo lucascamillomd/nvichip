@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nvichip/types.hpp"
+#include "fastp.hpp"
 
 namespace nvichip {
 
@@ -28,6 +29,7 @@ struct CliArgs {
     bool explicit_spp_cap = false;
     int32_t frip_extsize = 0;
     std::string assay;
+    std::optional<FastpOptions> fastp;
     bool span_set = false, policy_set = false, force_broad = false;
 
     AlignConfig align;
@@ -38,6 +40,7 @@ struct CliArgs {
 
 std::vector<std::string> split_csv(const std::string& s);
 void resolve_presets(CliArgs& args);
+void validate_fastp(const CliArgs& args);
 CliArgs parse_cli(int argc, char** argv);
 
 } // namespace nvichip

@@ -66,6 +66,15 @@ Inputs and outputs
   --rg-id ID --rg TAG:VAL   Read group ID and repeatable extra fields
   --emit-cgf <path>         Save filtered calling fragments to compact .cgf binary
 
+Raw reads (optional, run and batch only)
+  --fastp EXE               Stream fastp 1.3.6 into alignment. One file per mate, Phred+33
+                            Eight fastp workers, Q15, 40%% unqualified, at most 5 Ns
+  --fastp-length N          Minimum retained length (35, or 20 for CUT&RUN and CUT&Tag)
+  --fastp-adapter VALUE     auto (default), none or an explicit read 1 adapter
+  --fastp-adapter2 SEQ      Read 2 adapter with explicit read 1 adapter
+  --fastp-poly-g MODE       auto (header, default), on or off
+  --fastp-front1 N --fastp-front2 N   Required mate prefixes for paired Mint-ChIP only
+
 Assay defaults
   --assay <name>            chip-seq | cut-and-run | cut-and-tag | mint-chip
                             chip-seq, mint-chip: 500 bp span, no dovetail, remove duplicates
@@ -169,6 +178,10 @@ void resolve_presets(CliArgs& a) {
         if (!a.policy_set) a.filter.duplicate_policy = filter.duplicate_policy;
         a.align.dovetail |= align.dovetail;
     }
+    if (a.fastp && !a.fastp->min_length) {
+        const auto type = a.assay.empty() ? AssayType::Custom : assay_type(a.assay);
+        a.fastp->min_length = type == AssayType::CutAndRun || type == AssayType::CutAndTag ? 20 : 35;
+    }
     if (a.align.min_pe_span_bp < 0 || a.align.min_pe_span_bp > a.align.max_pe_span_bp ||
         a.align.max_pe_span_bp > 1000000) throw std::runtime_error("Invalid -I or -X fragment limits");
     if (a.force_broad) {
@@ -177,6 +190,28 @@ void resolve_presets(CliArgs& a) {
         if (a.peak.qvalue > a.peak.broad_cutoff)
             throw std::runtime_error("--broad-cutoff must be at least --qvalue");
     }
+}
+
+void validate_fastp(const CliArgs& a) {
+    if (!a.fastp) return;
+    const auto& f = *a.fastp;
+    const auto& in = a.align.input;
+    if (a.refine_peaks || a.peaks_only || in.phred64 || in.skip || in.upto != UINT64_MAX || in.trim5 || in.trim3)
+        throw std::runtime_error("--fastp requires full Phred+33 input without additional trimming, refinement or --peaks-only");
+    const bool mint = !a.assay.empty() && assay_type(a.assay) == AssayType::MintChip;
+    if (mint || f.front1 || f.front2) {
+        if (!mint || !a.align.paired || !f.front1 || !f.front2 || *f.front1 < 0 || *f.front2 < 0)
+            throw std::runtime_error("Mint-ChIP trimming requires paired reads and both nonnegative --fastp-front1 and --fastp-front2");
+    }
+    if (!f.adapter2.empty() && (!a.align.paired || f.adapter == "auto" || f.adapter == "none"))
+        throw std::runtime_error("--fastp-adapter2 requires paired reads with an explicit first adapter");
+    for (const auto* group : {&a.se_files, &a.r1_files, &a.r2_files, &a.ctrl_se, &a.ctrl_r1, &a.ctrl_r2}) {
+        if (group->size() > 1 || (!group->empty() && (group->front() == "-" || !fs::is_regular_file(group->front()))))
+            throw std::runtime_error("--fastp requires one regular FASTQ file per mate. Pretrim split or piped input separately");
+    }
+    if ((!a.r1_files.empty() && fs::equivalent(a.r1_files[0], a.r2_files[0])) ||
+        (!a.ctrl_r1.empty() && fs::equivalent(a.ctrl_r1[0], a.ctrl_r2[0])))
+        throw std::runtime_error("--fastp requires distinct R1 and R2 files");
 }
 
 CliArgs parse_cli(int argc, char** argv) {
@@ -258,6 +293,29 @@ CliArgs parse_cli(int argc, char** argv) {
         };
         if (arg == "-h" || arg == "--help") { print_usage(); std::exit(0); }
         else if (arg == "--assay") a.assay = need("--assay");
+        else if (arg == "--fastp" || arg.starts_with("--fastp-")) {
+            if (a.subcmd != "run" && a.subcmd != "batch")
+                throw std::runtime_error("--fastp requires run or batch");
+            if (!a.fastp) a.fastp.emplace();
+            auto& f = *a.fastp;
+            if (arg == "--fastp") f.executable = need("--fastp");
+            else if (arg == "--fastp-length") {
+                f.min_length = integer();
+                if (*f.min_length < 1 || *f.min_length > 512) throw std::runtime_error("Invalid --fastp-length");
+            } else if (arg == "--fastp-front1") f.front1 = integer();
+            else if (arg == "--fastp-front2") f.front2 = integer();
+            else if (arg == "--fastp-poly-g") {
+                f.poly_g = need("--fastp-poly-g");
+                if (f.poly_g != "auto" && f.poly_g != "on" && f.poly_g != "off")
+                    throw std::runtime_error("--fastp-poly-g expects auto, on or off");
+            } else if (arg == "--fastp-adapter" || arg == "--fastp-adapter2") {
+                auto& adapter = arg == "--fastp-adapter" ? f.adapter : f.adapter2;
+                adapter = need(arg.c_str());
+                if (!(arg == "--fastp-adapter" && (adapter == "none" || adapter == "auto")) &&
+                    (adapter.size() < 4 || adapter.find_first_not_of("ACGT") != std::string::npos))
+                    throw std::runtime_error("Invalid adapter sequence for " + arg);
+            } else throw std::runtime_error("Unknown argument: " + arg);
+        }
         else if (arg == "-x") a.index_prefix = need("-x");
         else if (arg == "--peaks-only" || arg == "--peak-only") {
             if (!calling && a.subcmd != "run" && a.subcmd != "batch")
@@ -609,6 +667,7 @@ CliArgs parse_cli(int argc, char** argv) {
         throw std::runtime_error("Control FASTQ options require run");
     if (a.subcmd == "batch" && (!a.se_files.empty() || a.align.paired || !a.assay.empty() || a.force_broad))
         throw std::runtime_error("Provide reads, assay and peak type in the batch manifest");
+    if (a.fastp && a.fastp->executable.empty()) throw std::runtime_error("Trimming options require --fastp EXE");
     return a;
 }
 

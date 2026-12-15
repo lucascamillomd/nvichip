@@ -10,6 +10,8 @@
 
 namespace nvichip {
 
+struct FastpOptions;
+
 // A single mate batch in contiguous flat buffers (host memory, ready for H2D copy)
 struct ReadBatch {
     uint32_t count = 0;                // Number of reads in this batch
@@ -60,6 +62,8 @@ public:
 
     // Read up to max_reads into batch. Returns number of reads read (0 on EOF).
     uint32_t next_batch(ReadBatch& batch, uint32_t max_reads);
+    // Consecutive R1/R2 records from a single fastp output stream.
+    uint32_t next_interleaved(ReadBatch& b1, ReadBatch& b2, uint32_t max_pairs);
 
     // Replay a validated input in increasing ordinal order. Use a fresh
     // reader for replay. Ordinal zero is the first record after --skip.
@@ -101,7 +105,7 @@ public:
     };
 
     FastqPipeline(const AlignConfig& config, const std::vector<std::string>& first,
-                  const std::vector<std::string>& second = {});
+                  const std::vector<std::string>& second = {}, const FastpOptions* trim = nullptr);
     ~FastqPipeline();
     FastqPipeline(const FastqPipeline&) = delete;
     FastqPipeline& operator=(const FastqPipeline&) = delete;
