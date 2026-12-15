@@ -244,6 +244,10 @@ void test_pairs(const Inputs& in) {
     expect_error([&] { read({r1}, {wrong}); }, "names");
     expect_error([&] { read({r1}, {fewer}); }, "count mismatch");
     expect_error([&] { read({r2}, {r1}); }, "wrong mate");
+    const auto swapped = in.write("swapped", record("a 2:N:0:0"));
+    expect_error([&] {
+        PairedFastqReader({swapped}, {fewer}, 6, 2, false, 2, {.check_mate_tags = true}).next_batch(a, b, 2);
+    }, "Illumina mate");
     expect_error([&] { read({r1}, {invalid}); }, "truncated");
     expect_error([&] { read({invalid}, {r2}); }, "truncated");
     expect_error([&] { read({r1, empty}, {empty, r2}); }, "per-file");
@@ -251,6 +255,23 @@ void test_pairs(const Inputs& in) {
     PairedFastqReader mismatch({r1}, {late});
     check(mismatch.next_batch(a, b, 1) == 1, "first pair not returned");
     expect_error([&] { mismatch.next_batch(a, b, 1); }, "pair 2");
+}
+
+void test_interleaved(const Inputs& in) {
+    ReadBatch a, b;
+    const auto path = in.write("interleaved", record("x/1 desc") + record("x/2", "TT", "I#") +
+                               record("y 1:N:0:0") + record("y 2:N:0:0"));
+    FastqReader input({path}, 6, 2, true);
+    check(input.next_interleaved(a, b, 1) == 1 && a.names == b.names && a.names[0] == "x" &&
+          a.raw_seqs[0] == "ACGT" && b.raw_seqs[0] == "TT" && b.raw_quals[0] == "I#", "interleaved data");
+    check(input.next_interleaved(a, b, 3) == 1 && a.names == b.names && b.names[0] == "y", "last pair");
+    check(!input.next_interleaved(a, b, 1) && !b.count, "interleaved EOF");
+    auto read = [&](const string& data) {
+        FastqReader({in.write("bad-interleaved", data)}).next_interleaved(a, b, 10);
+    };
+    expect_error([&] { read(record("x/1")); }, "missing mate");
+    expect_error([&] { read(record("x/1") + record("x/1")); }, "wrong mate");
+    expect_error([&] { read(record("x/1") + record("y/2")); }, "names");
 }
 
 void test_replay(const Inputs& in) {
@@ -286,6 +307,7 @@ int main() {
         test_invalid(in);
         test_pipeline(in);
         test_pairs(in);
+        test_interleaved(in);
         test_replay(in);
         std::cout << "[PASS] FASTQ decoding, file integrity and paired reads\n";
         return 0;

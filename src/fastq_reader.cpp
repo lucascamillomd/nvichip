@@ -1,4 +1,5 @@
 #include "nvichip/fastq_reader.hpp"
+#include "fastp.hpp"
 
 #include <zlib.h>
 #include <unistd.h>
@@ -311,6 +312,12 @@ struct FastqReader::Impl {
         if (keep_raw || mate) {
             auto name = read_name(r.header);
             if (mate) {
+                if (options.check_mate_tags) {
+                    const auto tag = r.header.substr(1 + name.size());
+                    if (tag.size() >= 5 && tag[0] == ' ' && (tag[1] == '1' || tag[1] == '2') &&
+                        tag[2] == ':' && (tag[3] == 'Y' || tag[3] == 'N') && tag[4] == ':' &&
+                        tag[1] != '0' + mate) fail("wrong Illumina mate field");
+                }
                 if (name.ends_with("/1") || name.ends_with("/2")) {
                     if (name.back() != '0' + mate) fail("wrong mate suffix on paired-end read");
                     name.remove_suffix(2);
@@ -436,6 +443,30 @@ uint32_t FastqReader::next_batch(ReadBatch& batch, uint32_t max_reads) {
     return batch.count;
 }
 
+uint32_t FastqReader::next_interleaved(ReadBatch& a, ReadBatch& b, uint32_t max_pairs) {
+    a.clear();
+    b.clear();
+    auto& in = *impl_;
+    Record r;
+    while (a.count < max_pairs && in.next_record(r)) {
+        // append copies the normalized name before a refill can invalidate r.
+        in.pair_names.clear();
+        in.mate = 1;
+        in.append(a, r);
+        ++in.record_no;
+        const auto mid = in.pair_names.size();
+        const auto file = in.file_idx;
+        if (!in.next_record(r) || file != in.file_idx)
+            throw std::runtime_error("Interleaved FASTQ is missing mate 2");
+        in.mate = 2;
+        in.append(b, r);
+        if (in.pair_names.compare(0, mid, in.pair_names, mid) != 0)
+            in.fail("interleaved mate names differ");
+        ++in.record_no;
+    }
+    return a.count;
+}
+
 PairedFastqReader::PairedFastqReader(const std::vector<std::string>& r1_paths,
                                      const std::vector<std::string>& r2_paths,
                                      int32_t mp_max, int32_t mp_min, bool keep_raw, int threads, ReadOptions options) {
@@ -493,6 +524,8 @@ struct FastqPipeline::Impl {
     uint64_t skip, remaining;
     std::unique_ptr<FastqReader> single;
     std::unique_ptr<PairedFastqReader> pair;
+    std::unique_ptr<FastpStream> fastp;
+    bool paired;
     std::counting_semaphore<9> free_slots{0}; // one extra permit for shutdown
     std::counting_semaphore<8> ready{0};
     int current = -1;
@@ -500,12 +533,16 @@ struct FastqPipeline::Impl {
     std::jthread worker;
 
     Impl(const AlignConfig& config, const std::vector<std::string>& first,
-         const std::vector<std::string>& second) {
+         const std::vector<std::string>& second, const FastpOptions* trim) : paired(!second.empty()) {
         skip = config.input.skip;
         remaining = config.input.upto;
         const int requested = config.batch_size > 0 ? config.batch_size : 524288;
         capacity = second.empty() ? requested : std::min(requested, 262144);
-        if (second.empty())
+        if (trim) {
+            if (first.size() != 1 || second.size() > 1)
+                throw std::runtime_error("--fastp requires one FASTQ file per mate");
+            fastp = std::make_unique<FastpStream>(*trim, config, first.front(), paired ? second.front() : "");
+        } else if (!paired)
             single = std::make_unique<FastqReader>(first, config.mismatch_max, config.mismatch_min,
                                                     config.emit_sam, config.threads, config.input);
         else
@@ -514,12 +551,12 @@ struct FastqPipeline::Impl {
         // Keep decoding during index startup. For single-end FASTQ without
         // raw strings, allow a queue of at most four million reads. Large
         // batches, pairs and SAM export keep the two-buffer pipeline.
-        size_t depth = pair || config.emit_sam ? 2 : std::clamp<size_t>((4 << 20) / capacity, 2, 8);
+        size_t depth = paired || config.emit_sam ? 2 : std::clamp<size_t>((4 << 20) / capacity, 2, 8);
         slots.resize(depth);
         free_slots.release(depth);
         for (auto& slot : slots) {
             slot.data.first.reserve(capacity, 100, config.emit_sam);
-            if (pair) slot.data.second.reserve(capacity, 100, config.emit_sam);
+            if (paired) slot.data.second.reserve(capacity, 100, config.emit_sam);
         }
         const auto regular = [](const std::string& f) { return f != "-" && std::filesystem::is_regular_file(f); };
         if (std::all_of(first.begin(), first.end(), regular) && std::all_of(second.begin(), second.end(), regular)) {
@@ -541,6 +578,7 @@ struct FastqPipeline::Impl {
     ~Impl() {
         if (worker.joinable()) {
             worker.request_stop();
+            if (fastp) fastp->cancel();
             free_slots.release();
             worker.join();
         }
@@ -550,6 +588,7 @@ struct FastqPipeline::Impl {
         const auto start = Clock::now();
         auto read_up_to = [&](uint64_t n) {
             const uint32_t limit = std::min<uint64_t>(capacity, n);
+            if (fastp) return fastp->read(slot.data.first, slot.data.second, limit);
             return pair ? pair->next_batch(slot.data.first, slot.data.second, limit)
                         : single->next_batch(slot.data.first, limit);
         };
@@ -577,16 +616,17 @@ struct FastqPipeline::Impl {
         }
         io_seconds += slot.seconds;
         finished = !slot.data.first.count;
+        if (finished && fastp) fastp->finish();
         return finished ? nullptr : &slot.data;
     }
 };
 
 FastqPipeline::FastqPipeline(const AlignConfig& config, const std::vector<std::string>& first,
-                             const std::vector<std::string>& second)
-    : impl_(std::make_unique<Impl>(config, first, second)) {}
+                             const std::vector<std::string>& second, const FastpOptions* trim)
+    : impl_(std::make_unique<Impl>(config, first, second, trim)) {}
 FastqPipeline::~FastqPipeline() = default;
 const FastqPipeline::Batch* FastqPipeline::next(double& io_seconds) { return impl_->next(io_seconds); }
 uint32_t FastqPipeline::capacity() const { return impl_->capacity; }
-bool FastqPipeline::paired() const { return bool(impl_->pair); }
+bool FastqPipeline::paired() const { return impl_->paired; }
 
 } // namespace nvichip

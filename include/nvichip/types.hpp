@@ -54,6 +54,7 @@ struct ReadOptions {
     uint64_t skip = 0, upto = UINT64_MAX;
     uint32_t trim5 = 0, trim3 = 0;
     bool phred64 = false, ignore_quals = false;
+    bool check_mate_tags = false; // verify Illumina mate fields on raw input
 };
 
 struct AlignConfig {

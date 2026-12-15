@@ -29,6 +29,8 @@ The [default build](docs/usage.md#build-options) targets your GPU and installs t
 
 Use a Bowtie2 `.bt2` index or build one with `bowtie2-build reference.fa genome`. Pass its prefix to `-x`. Large `.bt2l` indexes are unsupported.
 
+Supply trimmed FASTQ by default. For raw FASTQ, the optional [fastp integration](docs/usage.md#trim-raw-reads) streams retained reads into `run` or `batch`. See [timings and agreement](BENCHMARKS.md#streaming-raw-fastq-through-fastp).
+
 This paired-end H3K27ac example writes narrow peaks and QC to `acetylation/`.
 
 ```bash

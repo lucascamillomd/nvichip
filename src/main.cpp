@@ -217,10 +217,15 @@ void validate_library(const CliArgs& a) {
         if (!a.ctrl_r1.empty() || !a.ctrl_r2.empty())
             throw std::runtime_error("Single-end treatment requires single-end controls (--control-u)");
     }
+    validate_fastp(a);
 }
 
-std::unique_ptr<FastqPipeline> open_library(const CliArgs& a) {
-    return std::make_unique<FastqPipeline>(a.align, a.align.paired ? a.r1_files : a.se_files, a.r2_files);
+std::unique_ptr<FastqPipeline> open_library(const CliArgs& a, bool control = false) {
+    auto cfg = a.align;
+    if (control) cfg.emit_sam = false;
+    const auto& first = control ? (cfg.paired ? a.ctrl_r1 : a.ctrl_se) : (cfg.paired ? a.r1_files : a.se_files);
+    const auto opt = fastp_options(a, control);
+    return std::make_unique<FastqPipeline>(cfg, first, control ? a.ctrl_r2 : a.r2_files, opt ? &*opt : nullptr);
 }
 
 void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline> input,
@@ -244,7 +249,7 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
         if (control) cfg.emit_sam = false;
         Fragments raw, calling;
         FragmentStore device;
-        if (control) input = std::make_unique<FastqPipeline>(cfg, cfg.paired ? a.ctrl_r1 : a.ctrl_se, a.ctrl_r2);
+        if (control) input = open_library(a, true);
         align_fastq_gpu(index, *input, cfg, raw, alignment, nullptr, &device);
         input.reset();
         dedup_and_filter_gpu(raw, contigs, cfg.paired, a.filter, calling, filter, false, nullptr, &device,

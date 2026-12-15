@@ -1,5 +1,42 @@
 # Performance and agreement
 
+## Streaming raw FASTQ through fastp
+
+We compared [streaming](docs/usage.md#trim-raw-reads) with writing compressed FASTQ between fastp and nvichip. Both paths used the same native fastp 1.3.6 and nvichip executables. Streaming overlapped trimming and raw input validation with index loading and GPU alignment.
+
+| Input | Files | Stream | Time saved | CPU seconds, files / stream | Peak RSS MiB, files / stream | Temporary FASTQ MiB saved |
+|---|---:|---:|---:|---:|---:|---:|
+| Mouse, 1.5M raw pairs | 10.03 s | 7.87 s | 21.5% | 44.55 / 42.13 | 2,705 / 2,528 | 255.0 |
+| Mouse, 1.5M raw R1 reads | 5.58 s | 4.39 s | 21.4% | 23.34 / 20.44 | 2,719 / 2,514 | 118.5 |
+| Dog, 2M archived single reads | 6.08 s | 5.47 s | 10.0% | 12.49 / 11.33 | 2,216 / 2,200 | 64.8 |
+| Fly, 9.94M archived pairs | 17.97 s | 16.92 s | 5.8% | 69.83 / 62.92 | 1,220 / 1,539 | 732.1 |
+
+For raw mouse pairs, median times on the file path were 8.18 s in fastp and 1.79 s in nvichip. Streaming finished sooner in all 16 comparisons. Its extra validation pass reads the original files a second time. On the full fly library the overlapping processes used 319 MiB more peak host memory.
+
+The [individual runs](docs/fastp-runs.csv) used an RTX 4090 and eight logical CPUs (22–29) on a Core i9-14900KF under WSL 2. Both process trees had the same CPU affinity. We warmed up both paths with files on local storage and measured four rounds per input. The file path ran first in rounds 1 and 4, the stream first in rounds 2 and 3. We paused for other GPU users, repeated interrupted trials and kept the completed runs across quiet periods. Times are medians and memory values are the highest samples.
+
+The timer included fastp, index loading, alignment, duplicate removal, peak calling, reading both JSON reports and applying the Tree of Life Clock (ToLC) QC thresholds. It excluded downloading, building the index, scheduling and publication. The QC interpreter was already running. The file path omitted the extra scan to count discarded singletons. CPU time includes child processes. We sampled combined resident memory and device-wide NVML memory every 40 ms. Shared pages may count twice and sampling can miss short peaks. Device-wide usage started at 1,561 MiB and peaked at 5,353 MiB on both paths.
+
+### Inputs and settings
+
+* Mouse H3K27ac (SRR6267315, GRCm39) used the first 1.5 million raw 150 bp pairs, recompressed as one gzip member per mate. Of these, 1,430,817 pairs passed, with 418,542,139 bases, 44,001 discarded singletons and a 192 bp insert-size peak. We also used R1 alone as single-end input. fastp cut adapters from 129,193 single reads and retained 1,470,190.
+* Dog H3K4me1 (ERR2731505, ROS_Cfam_1.0) used two million archived, previously trimmed 50 bp single reads. This measures a second pass with no reads removed.
+* Fly H3K27ac (SRR20789460, BDGP6.54) used 9,941,265 archived, previously trimmed pairs. All passed, with a 50 bp insert-size peak and no singletons.
+
+We built nvichip with CUDA 13.3 for SM 89 and libdeflate (1.22 headers, 1.10 runtime). The fastp executable came from the BioContainers image `quay.io/biocontainers/fastp@sha256:cbbe2402b6b6704df470d7d77dcb498eefd5bcd01f4c38be0ec69899e79ac134`. We ran it natively with eight workers, Phred 15, 40% unqualified bases, five Ns, a 35 bp minimum, automatic adapters and disabled poly-G. We used `--detect_adapter_for_pe` for pairs. The file path used gzip level 1 and separate uncompressed singleton files. The streaming path used `--fastp fastp --fastp-poly-g off`.
+
+Both paths used `run --assay chip-seq --sensitive --end-to-end --min-mapq 30 --duplicate-policy remove --seed 42 -p 8 -q 0.01`, all non-mitochondrial calling contigs and no mask. Genome sizes were 2,654,605,484 for mouse, 2,384,195,665 for dog and 142,553,500 for fly. Pairs used `--fr --no-mixed --no-discordant -X 500 --batch-size 262144` and single reads used `--batch-size 524288`. Dog used `--broad --broad-cutoff 0.1 --broad-bg genome --broad-pileup fixed --extsize 2000`.
+
+### Scientific agreement
+
+Across the four inputs, we verified the normalized names, order, sequences, qualities, mates and duplicate-selection scores of 26,214,354 retained reads. Peak files and per-peak counts matched byte for byte, including 16,431 fly peaks and 27,873 dog peaks. All non-timing nvichip metrics and QC decisions matched. The mouse and dog subsets were below minimum depth. The fly library passed strict QC with 7,276,951 usable pairs. The same comparisons against nvichip 1.1 on the trimmed files also matched.
+
+The fastp command line differs by construction. Of the original fastp statistics, only its duplication estimate varied across independent launches, for both layouts. Four file runs alone on the same dog input gave 0.235424 or 0.235425 with identical compressed reads. We separately captured the original fastp report for each streaming input and verified every field against the saved JSON. ToLC uses the duplicate fraction from alignments for QC.
+
+### Cost of a GPU quality filter
+
+A separate probe tested the Q15 and N limits on 262,144 raw 150 bp mouse R1 reads with adapter and poly-G trimming disabled. The CUDA and CPU decisions agreed with fastp on every read, retaining 258,059. Over 20 iterations after four warm-ups, the median kernel took 0.20 ms. Transferring the packed bases and qualities to the GPU and returning the mask brought that to 8.79 ms. The four-thread CPU filter took 5.32 ms. A simulated alignment upload took 18.56 ms while the filter ran in another CUDA stream, compared with 8.58 ms alone. This probe excludes parsing, packing, adapter detection and QC. The implementation keeps trimming on the CPU.
+
 ## Peaks and QC from trimmed FASTQ
 
 We tested two mouse libraries on an RTX 4090 (24 GB) and a Core i9-14900KF (24 cores, 32 threads) with 64 GiB of RAM, Ubuntu 22.04 under WSL 2. Both libraries were used during development. Each comparison starts with identical trimmed, gzipped FASTQ files and a prebuilt GRCm39 index. It excludes downloading, sampling raw reads, trimming and building the index.
