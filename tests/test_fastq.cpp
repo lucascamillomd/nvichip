@@ -1,5 +1,6 @@
 // Host-only regression tests for the FASTQ decoder and paired stream validation.
 #include "nvichip/fastq_reader.hpp"
+#include "fastp.hpp"
 
 #include <zlib.h>
 #include <algorithm>
@@ -295,6 +296,191 @@ void test_replay(const Inputs& in) {
     const auto n = std::fread(data, 1, sizeof(data), out.get());
     check(string(data, n) == first + last, "replay lost FASTQ comments or applied trimming early");
 }
+
+string rc_seq(std::string_view s) {
+    string out(s.size(), 'N');
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[s.size() - 1 - i];
+        out[i] = c == 'A' ? 'T' : c == 'T' ? 'A' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'N';
+    }
+    return out;
+}
+
+void test_native_trim(const Inputs& in) {
+    const string ad1 = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA";
+    const string ad2 = "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT";
+    const string frag50 = "ACGTACGTACGTACGTTGCATGCATGCATGCATGCAACGTTGCATGCTAA";
+    const string frag40 = "TGCATGCATGCATGCATGCAACGTTGCATGCATGCATGCA";
+    const string frag80 = frag50 + "CGATCGATCGATCGATCGATCGATCGATCG";
+
+    // SE: explicit adapter, poly-G auto (@NS header), dimer, Q15/40%, >5 N, length filter
+    string se_data;
+    se_data += record("NS1:pass_trim", frag40 + ad1.substr(0, 20), string(60, 'I'));
+    se_data += record("NS1:dimer", "AC" + ad1 + string(25, 'A'), string(60, 'I'));
+    se_data += record("NS1:polyg", frag40 + string(20, 'G'), string(60, 'I'));
+    se_data += record("NS1:too_short", frag40.substr(0, 30) + ad1.substr(0, 30), string(60, 'I'));
+    se_data += record("NS1:lowq", frag50 + "ACGTACGTAC", string(25, '/') + string(35, '0'));
+    se_data += record("NS1:passq", frag50 + "ACGTACGTAC", string(24, '/') + string(36, '0'));
+    se_data += record("NS1:manyn", "NNNNNN" + frag50.substr(6) + "ACGTACGTAC", string(60, 'I'));
+    se_data += record("NS1:passn", "NNNNN" + frag50.substr(5) + "ACGTACGTAC", string(60, 'I'));
+    const auto se_path = in.write("trim_se.fq.gz", se_data, "wb");
+
+    FastpOptions opt;
+    opt.builtin = true;
+    opt.adapter = ad1;
+    opt.poly_g = "auto";
+    opt.min_length = 35;
+    opt.report = in.dir / "se.fastp.json";
+    opt.html = in.dir / "se.fastp.html";
+    AlignConfig cfg;
+    cfg.emit_sam = true;
+    cfg.threads = 2;
+
+    {
+        FastqPipeline pipe(cfg, {se_path}, {}, &opt);
+        double io = 0;
+        std::vector<string> kept_names, kept_seqs;
+        while (const auto* b = pipe.next(io)) {
+            for (uint32_t i = 0; i < b->first.count; ++i) {
+                kept_names.push_back(b->first.names[i]);
+                kept_seqs.push_back(b->first.raw_seqs[i]);
+            }
+        }
+        check(kept_names.size() == 4, "native SE kept count");
+        check(kept_names[0] == "NS1:pass_trim" && kept_seqs[0] == frag40, "native SE adapter trim");
+        // frag40 ends in "...GCA", so fastp's 1-mismatch-per-8 poly-G scan reaches the G at index 37.
+        check(kept_names[1] == "NS1:polyg" && kept_seqs[1] == frag40.substr(0, 37), "native SE poly-G auto trim");
+        check(kept_names[2] == "NS1:passq" && kept_seqs[2].size() == 60, "native SE quality boundary");
+        check(kept_names[3] == "NS1:passn" && kept_seqs[3].size() == 60, "native SE N-base boundary");
+    }
+    {
+        std::ifstream jf(opt.report);
+        string text((std::istreambuf_iterator<char>(jf)), {});
+        check(text.find("\"trimmer\": \"nvichip\"") != string::npos, "native trimmer provenance");
+        check(text.find("\"fastp_compat_version\": \"1.3.6\"") != string::npos, "fastp compat version");
+        check(text.find("\"passed_filter_reads\": 4") != string::npos, "SE passed count");
+        check(text.find("\"low_quality_reads\": 1") != string::npos, "SE lowq count");
+        check(text.find("\"too_many_N_reads\": 1") != string::npos, "SE N count");
+        check(text.find("\"adapter_dimer_reads\": 1") != string::npos, "SE dimer count");
+        check(text.find("\"too_short_reads\": 1") != string::npos, "SE short count");
+        check(fs::file_size(opt.html) > 0, "SE HTML report");
+    }
+
+    // PE: overlap read-through trimming, Mint-ChIP prefixes, insert_size peak=80, singleton count
+    string pe1, pe2;
+    for (int i = 0; i < 12; ++i) {
+        // 80 bp insert, 60 bp reads -> overlap_len = 40 -> offset = +20, insert_size = 80
+        pe1 += record("p" + std::to_string(i) + "/1", frag80.substr(0, 60), string(60, 'I'));
+        pe2 += record("p" + std::to_string(i) + "/2", rc_seq(frag80.substr(20, 60)), string(60, 'I'));
+    }
+    // Short 45 bp insert read-through -> overlap trims 15 bp of adapter from both mates
+    const string ins45 = frag50.substr(0, 45);
+    pe1 += record("rt/1", ins45 + ad1.substr(0, 15), string(60, 'I'));
+    pe2 += record("rt/2", rc_seq(ins45) + ad2.substr(0, 15), string(60, 'I'));
+    // Singleton: R1 passes, R2 fails low quality
+    pe1 += record("sing/1", frag80.substr(0, 60), string(60, 'I'));
+    pe2 += record("sing/2", rc_seq(frag80.substr(20, 60)), string(60, '#'));
+
+    const auto p1 = in.write("pe1.fq.gz", pe1, "wb");
+    const auto p2 = in.write("pe2.fq.gz", pe2, "wb");
+    FastpOptions pe_opt;
+    pe_opt.builtin = true;
+    pe_opt.adapter = ad1;
+    pe_opt.adapter2 = ad2;
+    pe_opt.poly_g = "off";
+    pe_opt.min_length = 35;
+    pe_opt.report = in.dir / "pe.fastp.json";
+    pe_opt.html = in.dir / "pe.fastp.html";
+    AlignConfig pe_cfg;
+    pe_cfg.paired = true;
+    pe_cfg.emit_sam = true;
+    pe_cfg.threads = 2;
+
+    {
+        FastqPipeline pipe(pe_cfg, {p1}, {p2}, &pe_opt);
+        double io = 0;
+        uint32_t total = 0;
+        string last1, last2;
+        while (const auto* b = pipe.next(io)) {
+            total += b->first.count;
+            check(b->first.count == b->second.count, "native PE mate counts");
+            if (b->first.count) {
+                last1 = b->first.raw_seqs.back();
+                last2 = b->second.raw_seqs.back();
+            }
+        }
+        check(total == 13, "native PE retained pairs");
+        check(last1 == ins45 && last2 == rc_seq(ins45), "native PE overlap adapter trim");
+    }
+    {
+        std::ifstream jf(pe_opt.report);
+        string text((std::istreambuf_iterator<char>(jf)), {});
+        check(text.find("\"peak\": 80") != string::npos, "native PE insert_size peak");
+        check(text.find("\"singletons_discarded\": 1") != string::npos, "native PE singleton count");
+    }
+
+    // Mint-ChIP prefixes (front1=4, front2=2) with overlap trimming
+    FastpOptions mint_opt = pe_opt;
+    mint_opt.front1 = 4;
+    mint_opt.front2 = 2;
+    mint_opt.report = in.dir / "mint.fastp.json";
+    mint_opt.html = in.dir / "mint.fastp.html";
+    {
+        FastqPipeline pipe(pe_cfg, {p1}, {p2}, &mint_opt);
+        double io = 0;
+        uint32_t total = 0;
+        while (const auto* b = pipe.next(io)) {
+            total += b->first.count;
+            check(b->first.raw_seqs[0].size() == 56 && b->second.raw_seqs[0].size() == 58, "Mint-ChIP front trim");
+        }
+        check(total == 13, "Mint-ChIP retained pairs");
+    }
+
+    // Early destruction (cancellation) must not hang or throw
+    { FastqPipeline cancelled(pe_cfg, {p1}, {p2}, &pe_opt); }
+
+    // Empty input must succeed and write zero-read report
+    const auto empty = in.write("empty_trim.fq", "");
+    FastpOptions empty_opt = opt;
+    empty_opt.report = in.dir / "empty.fastp.json";
+    empty_opt.html = in.dir / "empty.fastp.html";
+    {
+        FastqPipeline pipe(cfg, {empty}, {}, &empty_opt);
+        double io = 0;
+        check(!pipe.next(io), "empty native trim should return EOF");
+    }
+
+    // Strict raw validation must fail even when short reads would fail filtering
+    const auto short1 = in.write("short1.fq", record("x/1", "ACGT", "IIII"));
+    auto expect_pe_err = [&](const string& r2_data, std::string_view msg) {
+        const auto bad2 = in.write("bad2.fq", r2_data);
+        expect_error([&] {
+            FastqPipeline pipe(pe_cfg, {short1}, {bad2}, &pe_opt);
+            double io = 0;
+            while (pipe.next(io)) {}
+        }, msg);
+    };
+    expect_pe_err(record("y/2", "ACGT", "IIII"), "differ");
+    expect_pe_err("", "mismatch");
+    expect_pe_err(record("x/1", "ACGT", "IIII"), "wrong mate");
+    expect_pe_err("@x/2\nACGT\n+\nII", "length mismatch");
+    expect_pe_err("@x/2\nACGT\n+", "truncated");
+    expect_pe_err(record("x/2", "AC!T", "IIII"), "invalid");
+    const auto rev1 = in.write("rev1.fq", record("x 2:N:0:0", "ACGT", "IIII"));
+    const auto rev2 = in.write("rev2.fq", record("x 1:N:0:0", "ACGT", "IIII"));
+    expect_error([&] {
+        FastqPipeline pipe(pe_cfg, {rev1}, {rev2}, &pe_opt);
+        double io = 0;
+        while (pipe.next(io)) {}
+    }, "Illumina mate");
+    const auto trunc_gz = in.write("trunc.fq.gz", se_data, "wb");
+    fs::resize_file(trunc_gz, fs::file_size(trunc_gz) - 2);
+    expect_error([&] {
+        FastqPipeline pipe(cfg, {trunc_gz}, {}, &opt);
+        double io = 0;
+        while (pipe.next(io)) {}
+    }, "gzip");
+}
 } // namespace
 
 int main() {
@@ -309,6 +495,7 @@ int main() {
         test_pairs(in);
         test_interleaved(in);
         test_replay(in);
+        test_native_trim(in);
         std::cout << "[PASS] FASTQ decoding, file integrity and paired reads\n";
         return 0;
     } catch (const std::exception& e) {

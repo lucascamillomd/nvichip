@@ -83,7 +83,8 @@ private:
     uint32_t fchr_[5] = {0, 0, 0, 0, 0};
     double load_time_s_ = 0.0;
 
-    std::unique_ptr<MappedFile> reference_;
+    std::string reference_path_;
+    mutable std::unique_ptr<MappedFile> reference_;
 
     // Device pointers
     uint32_t* d_ebwt_ = nullptr;

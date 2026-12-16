@@ -33,7 +33,7 @@ DEFLATE_FLAGS := $(shell pkg-config --cflags libdeflate 2>/dev/null)
 DEFLATE_LIBS := $(shell pkg-config --libs libdeflate 2>/dev/null)
 else ifneq ($(LIBDEFLATE_PREFIX),)
 DEFLATE_FLAGS := -I$(LIBDEFLATE_PREFIX)/include
-DEFLATE_LIBS := -L$(LIBDEFLATE_PREFIX)/lib -ldeflate
+DEFLATE_LIBS := -L$(LIBDEFLATE_PREFIX)/lib -ldeflate -Xlinker -rpath -Xlinker $(LIBDEFLATE_PREFIX)/lib
 endif
 ifneq ($(DEFLATE_LIBS),)
 CXXFLAGS += -DNVICHIP_LIBDEFLATE $(DEFLATE_FLAGS)
@@ -52,9 +52,9 @@ LDFLAGS += $(HTS_LIBS)
 endif
 
 BIN := $(BUILD_DIR)/nvichip
-LIB_SRCS := aligner_gpu.cu bt2_index.cu dedup_filter_gpu.cu spp_gpu.cu macs3_gpu.cu \
+LIB_SRCS := aligner_gpu.cu bt2_index.cu dedup_filter_gpu.cu dup_bloom_gpu.cu spp_gpu.cu macs3_gpu.cu \
             cli.cpp alignment_input.cpp refine_peaks.cpp output_paths.cpp selection.cpp sam_writer.cpp sam_trace.cpp \
-            fastq_reader.cpp fastp.cpp mask_overlap.cu io_outputs.cpp
+            fastq_reader.cpp fastp.cpp native_trim.cpp mask_overlap.cu io_outputs.cpp
 LIB_OBJS := $(addprefix $(BUILD_DIR)/,$(addsuffix .o,$(LIB_SRCS)))
 TEST_BINS := $(addprefix $(BUILD_DIR)/,test_fastq test_selection test_unit peak_regression)
 TEST_OBJS := $(addprefix $(BUILD_DIR)/,test_fastq.cpp.o test_selection.cpp.o test_unit.cu.o peak_regression.cu.o)
@@ -72,6 +72,7 @@ $(BUILD_DIR):
 
 $(OBJS): Makefile $(wildcard config.local.mk)
 $(BUILD_DIR)/main.cpp.o: CXXFLAGS += -I$(CUDA_HOME)/include
+$(BUILD_DIR)/test_fastq.cpp.o: CXXFLAGS += -Isrc
 
 vpath %.cpp src tests
 vpath %.cu src tests
@@ -87,7 +88,7 @@ $(BUILD_DIR)/peak_regression: $(BUILD_DIR)/peak_regression.cu.o $(BUILD_DIR)/mac
 $(BIN) $(BUILD_DIR)/test_unit $(BUILD_DIR)/peak_regression:
 	$(NVCC) $(GENCODE) -o $@ $^ $(LDFLAGS)
 
-$(BUILD_DIR)/test_fastq: $(BUILD_DIR)/test_fastq.cpp.o $(BUILD_DIR)/fastq_reader.cpp.o $(BUILD_DIR)/fastp.cpp.o
+$(BUILD_DIR)/test_fastq: $(BUILD_DIR)/test_fastq.cpp.o $(BUILD_DIR)/fastq_reader.cpp.o $(BUILD_DIR)/fastp.cpp.o $(BUILD_DIR)/native_trim.cpp.o
 	$(CXX) $(CXXFLAGS) $^ -lz -lpthread $(DEFLATE_LIBS) -o $@
 
 $(BUILD_DIR)/test_selection: $(BUILD_DIR)/test_selection.cpp.o $(BUILD_DIR)/selection.cpp.o

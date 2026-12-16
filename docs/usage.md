@@ -16,7 +16,7 @@ You need a CUDA Toolkit with CUB, a C++20 compiler with OpenMP, Make, zlib and O
 
 The default build targets GPUs visible to `nvcc`. Set `CUDA_ARCH` when building on a host without the target GPU. Use a new `BUILD_DIR` when changing compiler options or dependencies.
 
-The build uses `pkg-config` to find HTSlib and libdeflate. HTSlib enables SAM and BAM input and BAM output. SAM output always works. Libdeflate speeds up decoding of multi-member gzip streams. To use libraries outside the system paths, set `HTS_PREFIX` or `LIBDEFLATE_PREFIX` in `config.local.mk` or on the make command line. Each prefix should contain `include` and `lib` directories.
+The build uses `pkg-config` to find HTSlib and libdeflate. HTSlib enables SAM and BAM input and BAM output. SAM output always works. Libdeflate speeds up decoding of both single-member and multi-member gzip streams. To use libraries outside the system paths, set `HTS_PREFIX` or `LIBDEFLATE_PREFIX` in `config.local.mk` or on the make command line. Each prefix should contain `include` and `lib` directories (both prefixes embed runtime `rpath` entries).
 
 ## Choose a command
 
@@ -81,32 +81,39 @@ Duplicate selection groups single reads by strand and 5' coordinate and pairs by
 
 ### Trim raw reads
 
-Use `--fastp EXE` only for raw input. Without it, nvichip consumes the supplied reads directly. Install the nlohmann JSON headers (`nlohmann-json3-dev` on Ubuntu) before building in a fresh directory. Supply a separate trusted fastp 1.3.6 executable at runtime. nvichip checks the version in the report. The integration uses Linux pipes, `memfd_create` and `/proc/self/fd`. It also works on WSL 2.
+Use `--trim` (recommended) or `--fastp EXE` only for raw input. Without either flag, nvichip consumes the supplied reads directly.
+
+- **`--trim`** runs nvichip's built-in fastp 1.3.6-compatible trimmer, raw validator and QC reporter in process with zero extra build dependencies (no `nlohmann-json3-dev` or external `fastp` executable required). It uses a 1 GiB GPU-accelerated duplication Bloom filter when at least 6 GiB of VRAM is free (released before peak calling and SPP), falling back automatically to demand-paged host memory otherwise. Reports record `"trimmer": "nvichip"`, `"fastp_compat_version": "1.3.6"` and `"summary.fastp_version": "nvichip-2.0"`.
+- **`--fastp EXE`** streams an external trusted fastp 1.3.6 executable over Linux pipes (`memfd_create` and `/proc/self/fd`). Building with `--fastp EXE` support requires `nlohmann-json3-dev` (`<nlohmann/json.hpp>`).
 
 ```bash
-make -j2 BUILD_DIR=build/trim
-build/trim/nvichip run -x genome -1 raw_R1.fq.gz -2 raw_R2.fq.gz \
+# Built-in fastp 1.3.6-compatible trimming (recommended, no external fastp needed)
+nvichip run -x genome -1 raw_R1.fq.gz -2 raw_R2.fq.gz \
+  --trim --assay chip-seq --trim-poly-g off -p 8 -o paired
+nvichip run -x genome -U raw.fq.gz \
+  --trim --assay cut-and-run --trim-adapter none -p 8 -o single
+
+# External fastp 1.3.6 streaming (requires nlohmann-json3-dev at build time)
+nvichip run -x genome -1 raw_R1.fq.gz -2 raw_R2.fq.gz \
   --fastp /path/to/fastp --assay chip-seq --fastp-poly-g off -o paired
-build/trim/nvichip run -x genome -U raw.fq.gz --fastp fastp \
-  --assay cut-and-run --fastp-adapter none -o single
 ```
 
-fastp runs on the CPU with eight workers, a quality threshold of Phred 15, at most 40% unqualified bases and at most five Ns. The worker count affects the paired insert-size estimate. `-p` controls nvichip threads separately. Budget CPU time for both programs and a concurrent validation pass over the raw files. Validation checks all records, including discarded mates. The GPU aligns the retained reads as they arrive.
+Both modes apply the same fastp 1.3.6 filtering rules (Phred 15, at most 40% unqualified bases, at most five Ns), eight-worker paired insert-size sampling (`(pair_index / 1000) % 8 == 0`), and strict raw input validation over every record, including discarded mates. The GPU aligns retained reads as batches arrive.
 
-| Setting | Behavior |
+| Setting (`--trim-*` or `--fastp-*`) | Behavior |
 |---|---|
-| `--fastp-length N` | Default 35 bases, or 20 for CUT&RUN and CUT&Tag |
-| `--fastp-adapter auto` | Default single-end detection or paired detection with `--detect_adapter_for_pe` |
-| `--fastp-adapter none` | Disable adapter trimming |
-| `--fastp-adapter SEQ` | Explicit uppercase ACGT sequence. Optionally add `--fastp-adapter2 SEQ` for R2 |
-| `--fastp-poly-g auto` | Default decision from the instrument header. Use `on` or `off` to force a policy |
-| `--fastp-front1 N --fastp-front2 N` | Required only for paired Mint-ChIP. Supply both prefix lengths, including any zero |
+| `--trim-length N` / `--fastp-length N` | Default 35 bases, or 20 for CUT&RUN and CUT&Tag |
+| `--trim-adapter auto` / `--fastp-adapter auto` | Default single-end detection or paired detection (`--detect_adapter_for_pe`) |
+| `--trim-adapter none` / `--fastp-adapter none` | Disable adapter trimming |
+| `--trim-adapter SEQ` / `--fastp-adapter SEQ` | Explicit uppercase ACGT sequence. Optionally add `--trim-adapter2 SEQ` / `--fastp-adapter2 SEQ` for R2 |
+| `--trim-poly-g auto` / `--fastp-poly-g auto` | Default decision from the instrument header. Use `on` or `off` to force a policy |
+| `--trim-front1 N --trim-front2 N` | Required only for paired Mint-ChIP (or `--fastp-front1 N --fastp-front2 N`). Supply both prefix lengths, including any zero |
 
-Use one regular, four-line Phred+33 FASTQ or FASTQ.gz per mate, with reads up to 512 bases. `-U` always means single-end. Prepare split runs, interleaved input, barcode extraction and other protocols separately with fastp, then omit `--fastp`. Streaming is incompatible with stdin, additional trimming, skipping, read limits, peak refinement and `--peaks-only`.
+Use one regular, four-line Phred+33 FASTQ or FASTQ.gz per mate, with reads up to 512 bases. `-U` always means single-end. Prepare split runs, interleaved input, barcode extraction and other protocols separately with fastp, then omit `--trim` and `--fastp`. Integrated trimming is incompatible with stdin, additional trimming (`-5`/`-3`), skipping (`-s`), read limits (`-u`), `--phred64`, `--refine-peaks` and `--peaks-only`.
 
-Controls must also be raw and share the treatment's trim settings. A batch uses the same flags for all rows, with length defaults resolved per assay. Run separate commands when settings differ. For each library, nvichip writes `fastp.html` and `fastp.json`, with a `control.` prefix for control reports. The JSON keeps fastp's fields and adds `singletons_discarded`. The command records ephemeral file descriptors. Only intact pairs enter alignment. No trimmed FASTQ is saved. Check the exit status before using any output.
+Controls must also be raw and share the treatment's trim settings. A batch uses the same flags for all rows, with length defaults resolved per assay. Run separate commands when settings differ. For each library, nvichip writes `fastp.html` and `fastp.json`, with a `control.` prefix for control reports. The JSON keeps fastp's summary, filtering, duplication, insert-size and adapter-cutting fields and adds `singletons_discarded`. Only intact pairs enter alignment. No trimmed FASTQ is saved. Check the exit status before using any output.
 
-The eight-worker fastp duplication estimate can vary between independent runs on identical inputs. The JSON preserves the value fastp reported. nvichip calculates its own duplicate count from aligned fragments. To run the optional regression tests, put fastp 1.3.6 and `bowtie2-build` on `PATH` and run `python3 tests/test_fastp.py --binary build/trim/nvichip`.
+The external eight-worker fastp duplication estimate can vary slightly between independent runs on identical inputs; `--trim` uses a deterministic two-phase Bloom filter. nvichip always calculates alignment duplicate counts separately from aligned fragments. To run the optional integration test, put fastp 1.3.6 and `bowtie2-build` on `PATH` and run `python3 tests/test_fastp.py --binary build/nvichip --mode native` (or `--mode both` when built with `nlohmann-json3-dev`).
 
 ### Refine paired-end peaks
 

@@ -7,6 +7,7 @@
 namespace nvichip {
 
 struct FastpOptions {
+    bool builtin = false;
     std::string executable;
     std::string adapter = "auto", adapter2;
     std::string poly_g = "auto";

@@ -46,7 +46,7 @@ def scientific(path):
     return data
 
 
-def check_reads(work, paired):
+def check_reads(work, mode, paired):
     def records(mate):
         with gzip.open(work / f"t{mate}.fq.gz", "rt") as stream:
             for header in stream:
@@ -56,7 +56,7 @@ def check_reads(work, paired):
                 yield name.removesuffix(f"/{mate}") if paired else name, sequence, next(stream).strip()
 
     first, second = records(1), records(2)
-    for line in (work / "stream/out.sam").read_text().splitlines():
+    for line in (work / f"{mode}/out.sam").read_text().splitlines():
         if line.startswith("@"):
             continue
         fields = line.split("\t")
@@ -67,7 +67,32 @@ def check_reads(work, paired):
     assert next(first, None) is None and (not paired or next(second, None) is None)
 
 
-def compare(work, binary, fastp, paired, settings, switches, *alignment, minimum=35, control=False):
+def check_native_report(original, native, singles, paired):
+    assert native["trimmer"] == "nvichip"
+    assert native["fastp_compat_version"] == "1.3.6"
+    assert native["summary"]["fastp_version"].startswith("nvichip-")
+    assert native["summary"]["sequencing"] == original["summary"]["sequencing"]
+    for stage in ("before_filtering", "after_filtering"):
+        rs, ns = original["summary"][stage], native["summary"][stage]
+        for k in ("total_reads", "total_bases", "q20_bases", "q30_bases", "read1_mean_length"):
+            assert ns[k] == rs[k], (stage, k, rs[k], ns[k])
+        if paired:
+            assert ns["read2_mean_length"] == rs["read2_mean_length"]
+        for k in ("q20_rate", "q30_rate", "gc_content"):
+            assert abs(ns[k] - rs[k]) <= 1e-5, (stage, k, rs[k], ns[k])
+    assert native["filtering_result"] == original["filtering_result"]
+    assert native["singletons_discarded"] == singles
+    assert abs(native["duplication"]["rate"] - original["duplication"]["rate"]) <= 1e-4
+    if paired:
+        assert native["insert_size"] == original["insert_size"]
+    if "adapter_cutting" in original:
+        assert native["adapter_cutting"] == original["adapter_cutting"]
+    else:
+        assert "adapter_cutting" not in native
+
+
+def compare(work, binary, fastp, paired, settings, switches, *alignment,
+            minimum=35, control=False, test_external=True, test_native=True):
     def run(*cmd):
         result = subprocess.run(cmd, cwd=work, capture_output=True, timeout=60)
         assert result.returncode == 0, (cmd, result.stderr.decode())
@@ -81,77 +106,99 @@ def compare(work, binary, fastp, paired, settings, switches, *alignment, minimum
     run(fastp, *args, "--thread", "8", "--compression", "1", "--qualified_quality_phred", "15",
         "--unqualified_percent_limit", "40", "--n_base_limit", "5", "--length_required", str(minimum),
         "--json", "expected.json", "--html", "expected.html", *settings)
-    for mode, prefix, options in (("file", "t", []), ("stream", "r", ["--fastp", fastp, *switches])):
+    runs = [("file", "t", [])]
+    if test_external:
+        runs.append(("stream", "r", ["--fastp", fastp, *switches]))
+    if test_native:
+        runs.append(("native", "r", ["--trim", *switches]))
+    for mode, prefix, options in runs:
         if (work / mode).exists():
             shutil.rmtree(work / mode)
         (work / mode).mkdir()
         if control:
-            options += ["--control-1", prefix + "1.fq.gz", "--control-2", prefix + "2.fq.gz"]
+            options = [*options, "--control-1", prefix + "1.fq.gz", "--control-2", prefix + "2.fq.gz"]
         run(binary, "run", "-x", "ref", *reads(prefix), *options, *alignment, "--batch-size", "127",
             "-o", mode, "-S", mode + "/out.sam", "--emit-cgf", mode + "/out.cgf")
     original = json.loads((work / "expected.json").read_bytes())
     singles = sum(len((work / f"u{i}.fq").read_bytes().splitlines()) // 4 for i in (1, 2)) if paired else 0
     original.pop("command")
-    for name in (["fastp", "control.fastp"] if control else ["fastp"]):
-        streamed = json.loads((work / f"stream/{name}.json").read_bytes())
-        assert (work / f"stream/{name}.html").stat().st_size > 0
-        assert streamed.pop("singletons_discarded") == singles
-        streamed.pop("command")
-        assert original == streamed, [k for k in original if original[k] != streamed.get(k)]
-    assert not list((work / "stream").glob("*.fq*"))
-    check_reads(work, paired)
-    assert scientific(work / "file/metrics.json") == scientific(work / "stream/metrics.json")
     peaks = "peaks.broadPeak" if "--broad" in alignment else "peaks.narrowPeak"
-    for name in ("out.sam", "out.cgf", "per_peak_counts.tsv", peaks):
-        assert (work / "file" / name).read_bytes() == (work / "stream" / name).read_bytes(), name
+    for mode in ([m for m, _, _ in runs if m != "file"]):
+        for name in (["fastp", "control.fastp"] if control else ["fastp"]):
+            report = json.loads((work / f"{mode}/{name}.json").read_bytes())
+            assert (work / f"{mode}/{name}.html").stat().st_size > 0
+            if mode == "stream":
+                assert report.pop("singletons_discarded") == singles
+                report.pop("command")
+                assert original == report, [k for k in original if original[k] != report.get(k)]
+            else:
+                check_native_report(original, report, singles, paired)
+        assert not list((work / mode).glob("*.fq*"))
+        check_reads(work, mode, paired)
+        assert scientific(work / "file/metrics.json") == scientific(work / f"{mode}/metrics.json")
+        for name in ("out.sam", "out.cgf", "per_peak_counts.tsv", peaks):
+            assert (work / "file" / name).read_bytes() == (work / mode / name).read_bytes(), (mode, name)
     return original
 
 
-def check(work, binary, fastp):
+def check(work, binary, fastp, test_external=True, test_native=True):
     inputs(work)
-    single = compare(work, binary, fastp, False, [], [])
+    kw = dict(test_external=test_external, test_native=test_native)
+    single = compare(work, binary, fastp, False, [], [], **kw)
     compare(work, binary, fastp, False, ["--adapter_sequence", ADAPTERS[0]],
-            ["--fastp-adapter", ADAPTERS[0], "--fastp-length", "20"], minimum=20)
+            ["--fastp-adapter", ADAPTERS[0], "--fastp-length", "20"], minimum=20, **kw)
     report = compare(work, binary, fastp, False, ["--disable_adapter_trimming", "--trim_poly_g"],
-                     ["--fastp-adapter", "none", "--fastp-poly-g", "on"], "--assay", "cut-and-run", "--broad", minimum=20)
+                     ["--fastp-adapter", "none", "--fastp-poly-g", "on"], "--assay", "cut-and-run", "--broad", minimum=20, **kw)
     assert report["summary"]["after_filtering"]["total_bases"] == 455 * 60 - 24
-    compare(work, binary, fastp, True, ["--detect_adapter_for_pe"], [], control=True)
+    compare(work, binary, fastp, True, ["--detect_adapter_for_pe"], [], control=True, **kw)
     explicit = ["--adapter_sequence", ADAPTERS[0], "--adapter_sequence_r2", ADAPTERS[1], "--disable_trim_poly_g"]
     switches = ["--fastp-adapter", ADAPTERS[0], "--fastp-adapter2", ADAPTERS[1], "--fastp-poly-g", "off"]
-    report = compare(work, binary, fastp, True, explicit, switches)
+    report = compare(work, binary, fastp, True, explicit, switches, **kw)
     assert report["insert_size"]["peak"] == 85
     for key in ("adapter_dimer_reads", "too_short_reads", "low_quality_reads", "too_many_N_reads"):
         assert report["filtering_result"][key] > 0, key
     compare(work, binary, fastp, True, explicit + ["--trim_front1", "4", "--trim_front2", "2"],
-            switches + ["--fastp-front1", "4", "--fastp-front2", "2"], "--assay", "mint-chip")
+            switches + ["--fastp-front1", "4", "--fastp-front2", "2"], "--assay", "mint-chip", **kw)
     # A shared index must not leak a previous row's assay settings or reports.
     (work / "batch.tsv").write_text(
         "one\tchip-seq\tnarrow\tpe\tr1.fq.gz\tr2.fq.gz\tr1.fq.gz\tr2.fq.gz\n"
         "two\tcut-and-tag\tbroad\tse\tr1.fq.gz\t-\n"
     )
-    subprocess.run([binary, "batch", "-x", "ref", "--fastp", fastp, "--manifest", "batch.tsv",
-                    "--batch-size", "127", "-o", "batch"], cwd=work, check=True, timeout=60)
-    for path, length in (("one/fastp", 35), ("one/control.fastp", 35), ("two/fastp", 20)):
-        data = json.loads((work / f"batch/{path}.json").read_bytes())
-        assert f"--length_required {length} " in data["command"]
-        assert data["summary"]["before_filtering"]["total_reads"] == (912 if length == 35 else 456)
-    assert (work / "batch/two/peaks.broadPeak").exists()
+    active_modes = []
+    if test_external:
+        active_modes.append(("batch-ext", ["--fastp", fastp]))
+    if test_native:
+        active_modes.append(("batch-nat", ["--trim"]))
+    for outdir, flag in active_modes:
+        subprocess.run([binary, "batch", "-x", "ref", *flag, "--manifest", "batch.tsv",
+                        "--batch-size", "127", "-o", outdir], cwd=work, check=True, timeout=60)
+        for path, length in (("one/fastp", 35), ("one/control.fastp", 35), ("two/fastp", 20)):
+            data = json.loads((work / f"{outdir}/{path}.json").read_bytes())
+            assert f"--length_required {length} " in data["command"]
+            assert data["summary"]["before_filtering"]["total_reads"] == (912 if length == 35 else 456)
+        assert (work / f"{outdir}/two/peaks.broadPeak").exists()
     # Valid pairs can all fail length filtering.
     (work / "bad1.fq").write_text("@x/1\nACTG\n+\nIIII\n")
     (work / "bad2.fq").write_text("@x/2\nACTG\n+\nIIII\n")
-    subprocess.run([binary, "run", "-x", "ref", "-1", "bad1.fq", "-2", "bad2.fq", "--fastp", fastp,
-                    "--fastp-adapter", "none", "-o", "empty"], cwd=work, check=True, timeout=30)
-    assert json.loads((work / "empty/metrics.json").read_bytes())["alignment"]["input_fragments"] == 0
+    for label, flag in active_modes:
+        empty_dir = f"empty-{label}"
+        subprocess.run([binary, "run", "-x", "ref", "-1", "bad1.fq", "-2", "bad2.fq", *flag,
+                        "--fastp-adapter", "none", "-o", empty_dir], cwd=work, check=True, timeout=30)
+        assert json.loads((work / f"{empty_dir}/metrics.json").read_bytes())["alignment"]["input_fragments"] == 0
     # A bad pair must fail even if both mates are too short to reach stdout.
     for contents in ("@y/2\nACTG\n+\nIIII\n", "", "@x/2\nACTG\n+\nII", "@x/2\nAC!G\n+\nIIII\n"):
         (work / "bad2.fq").write_text(contents)
-        result = subprocess.run([binary, "run", "-x", "ref", "-1", "bad1.fq", "-2", "bad2.fq",
-                                 "--fastp", fastp, "-o", "bad"], cwd=work, capture_output=True, timeout=30)
-        assert result.returncode == 1 and not (work / "bad/metrics.json").exists(), result.stderr
+        for _, flag in active_modes:
+            result = subprocess.run([binary, "run", "-x", "ref", "-1", "bad1.fq", "-2", "bad2.fq",
+                                     *flag, "-o", "bad"], cwd=work, capture_output=True, timeout=30)
+            assert result.returncode == 1 and not (work / "bad/metrics.json").exists(), result.stderr
     (work / "corrupt.gz").write_bytes((work / "r1.fq.gz").read_bytes()[:-1])
-    result = subprocess.run([binary, "run", "-x", "ref", "-U", "corrupt.gz", "--fastp", fastp,
-                             "-o", "bad"], cwd=work, capture_output=True, timeout=30)
-    assert result.returncode == 1 and not (work / "bad/metrics.json").exists(), result.stderr
+    for _, flag in active_modes:
+        result = subprocess.run([binary, "run", "-x", "ref", "-U", "corrupt.gz", *flag,
+                                 "-o", "bad"], cwd=work, capture_output=True, timeout=30)
+        assert result.returncode == 1 and not (work / "bad/metrics.json").exists(), result.stderr
+    if not test_external:
+        return
     # A producer can fail after writing valid data, or exit zero without a report.
     stub = work / "bad-fastp"
     for status in (0, 7):
@@ -181,7 +228,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/nvichip"))
     parser.add_argument("--fastp", default="fastp")
+    parser.add_argument("--mode", choices=("both", "native", "external"), default="both")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nvichip-fastp-") as folder:
-        check(Path(folder), args.binary.resolve(), str(Path(shutil.which(args.fastp) or args.fastp).resolve()))
-    print("[PASS] fastp streaming, reports, alignment, peaks and QC")
+        check(Path(folder), args.binary.resolve(), str(Path(shutil.which(args.fastp) or args.fastp).resolve()),
+              test_external=args.mode in ("both", "external"),
+              test_native=args.mode in ("both", "native"))
+    print("[PASS] fastp streaming, native trimming, reports, alignment, peaks and QC")

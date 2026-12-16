@@ -1,5 +1,6 @@
 #include "nvichip/fastq_reader.hpp"
 #include "fastp.hpp"
+#include "native_trim.hpp"
 
 #include <zlib.h>
 #include <unistd.h>
@@ -525,10 +526,12 @@ struct FastqPipeline::Impl {
     std::unique_ptr<FastqReader> single;
     std::unique_ptr<PairedFastqReader> pair;
     std::unique_ptr<FastpStream> fastp;
+    std::unique_ptr<NativeTrimStream> native_trim;
     bool paired;
     std::counting_semaphore<9> free_slots{0}; // one extra permit for shutdown
     std::counting_semaphore<8> ready{0};
     int current = -1;
+    uint64_t batches_emitted = 0;
     bool finished = false;
     std::jthread worker;
 
@@ -541,22 +544,27 @@ struct FastqPipeline::Impl {
         if (trim) {
             if (first.size() != 1 || second.size() > 1)
                 throw std::runtime_error("--fastp requires one FASTQ file per mate");
-            fastp = std::make_unique<FastpStream>(*trim, config, first.front(), paired ? second.front() : "");
+            if (trim->builtin)
+                native_trim = std::make_unique<NativeTrimStream>(*trim, config, first.front(), paired ? second.front() : "");
+            else
+                fastp = std::make_unique<FastpStream>(*trim, config, first.front(), paired ? second.front() : "");
         } else if (!paired)
             single = std::make_unique<FastqReader>(first, config.mismatch_max, config.mismatch_min,
                                                     config.emit_sam, config.threads, config.input);
         else
             pair = std::make_unique<PairedFastqReader>(first, second, config.mismatch_max,
                                                        config.mismatch_min, config.emit_sam, config.threads, config.input);
-        // Keep decoding during index startup. For single-end FASTQ without
-        // raw strings, allow a queue of at most four million reads. Large
-        // batches, pairs and SAM export keep the two-buffer pipeline.
-        size_t depth = paired || config.emit_sam ? 2 : std::clamp<size_t>((4 << 20) / capacity, 2, 8);
+        // Keep decoding during index startup. For single-end pretrimmed FASTQ
+        // without raw strings, allow a queue of at most four million reads.
+        // Native trimming, pairs and SAM export use a two-buffer pipeline to
+        // keep memory tight and avoid cold page faults across unused slots.
+        size_t depth = (paired || config.emit_sam || native_trim) ? 2 : std::clamp<size_t>((4 << 20) / capacity, 2, 8);
         slots.resize(depth);
         free_slots.release(depth);
+        const size_t reserve_len = native_trim ? 152 : 100;
         for (auto& slot : slots) {
-            slot.data.first.reserve(capacity, 100, config.emit_sam);
-            if (paired) slot.data.second.reserve(capacity, 100, config.emit_sam);
+            slot.data.first.reserve(capacity, reserve_len, config.emit_sam);
+            if (paired) slot.data.second.reserve(capacity, reserve_len, config.emit_sam);
         }
         const auto regular = [](const std::string& f) { return f != "-" && std::filesystem::is_regular_file(f); };
         if (std::all_of(first.begin(), first.end(), regular) && std::all_of(second.begin(), second.end(), regular)) {
@@ -579,6 +587,7 @@ struct FastqPipeline::Impl {
         if (worker.joinable()) {
             worker.request_stop();
             if (fastp) fastp->cancel();
+            if (native_trim) native_trim->cancel();
             free_slots.release();
             worker.join();
         }
@@ -587,7 +596,13 @@ struct FastqPipeline::Impl {
     void read(Slot& slot) {
         const auto start = Clock::now();
         auto read_up_to = [&](uint64_t n) {
-            const uint32_t limit = std::min<uint64_t>(capacity, n);
+            uint32_t limit = std::min<uint64_t>(capacity, n);
+            // Emit a smaller first batch when native trimming so the GPU begins
+            // aligning sooner while batch 1 trims in parallel.
+            if (native_trim && batches_emitted == 0 && skip == 0) {
+                limit = std::min<uint32_t>(limit, paired ? 65536u : 131072u);
+            }
+            if (native_trim) return native_trim->read(slot.data.first, slot.data.second, limit);
             if (fastp) return fastp->read(slot.data.first, slot.data.second, limit);
             return pair ? pair->next_batch(slot.data.first, slot.data.second, limit)
                         : single->next_batch(slot.data.first, limit);
@@ -598,6 +613,7 @@ struct FastqPipeline::Impl {
             skip -= n;
         }
         remaining -= read_up_to(remaining);
+        ++batches_emitted;
         slot.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     }
 
@@ -617,6 +633,7 @@ struct FastqPipeline::Impl {
         io_seconds += slot.seconds;
         finished = !slot.data.first.count;
         if (finished && fastp) fastp->finish();
+        if (finished && native_trim) native_trim->finish();
         return finished ? nullptr : &slot.data;
     }
 };
