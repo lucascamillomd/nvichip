@@ -1,5 +1,37 @@
 # Performance and agreement
 
+## Native in-process FASTQ trimming
+
+We compared built-in [`--trim`](docs/usage.md#trim-raw-reads) (fastp 1.3.6-compatible in-process trimming, validation and QC reporting) with the file-based baseline (`fastp 1.3.6 --thread 8 --compression 1` followed by the same `nvichip` executable on the trimmed gzip files). All runs used the same four inputs, non-mitochondrial calling contigs, genome sizes, CPU affinity (logical CPUs 22–29 on a Core i9-14900KF) and RTX 4090 as the earlier streaming comparison.
+
+| Input | Files | Native `--trim` | Speedup vs files | Speedup vs PR #11 stream¹ | CPU seconds, files / native | Peak RSS MiB, files / native | Peak GPU MiB, files / native | Temporary FASTQ MiB saved |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Mouse, 1.5M raw pairs | 10.75 s | 2.36 s | 4.56× (78.0%) | 3.33× | 47.89 / 6.76 | 1,314 / 1,480 | 4,796 / 5,848 | 255.0 |
+| Mouse, 1.5M raw R1 reads | 6.29 s | 1.58 s | 3.99× (74.9%) | 2.78× | 26.23 / 3.75 | 1,248 / 1,006 | 4,936 / 5,968 | 118.5 |
+| Dog, 2M archived single reads | 6.18 s | 1.18 s | 5.25× (80.9%) | 4.64× | 13.18 / 2.35 | 1,195 / 611 | 4,700 / 5,742 | 64.8 |
+| Fly, 9.94M archived pairs | 21.26 s | 3.31 s | 6.42× (84.4%) | 5.11× | 78.33 / 11.42 | 1,223 / 1,103 | 3,078 / 4,120 | 732.1 |
+
+¹ Compares against the earlier [PR #11 external-fastp stream medians](docs/fastp-runs.csv) (`7.87 s`, `4.39 s`, `5.47 s`, `16.92 s`), measured in a separate session on the same machine and affinity.
+
+The [individual runs](docs/native-trim-runs.csv) warmed up both paths and measured four alternating rounds per input (`file` first in rounds 1 and 4, `native` first in rounds 2 and 3), checking NVML compute apps to ensure no competing GPU job ran during any timed round. Times are medians; memory columns report the highest 40 ms sample. Device-wide VRAM started at 1,136–1,144 MiB.
+
+### Why native trimming is 4.0×–6.4× faster
+
+1. **Single-pass input and direct `ReadBatch` encoding**: Eliminates external `fastp`'s repeated input scans, pipe serialization, compressed intermediate FASTQ and redundant raw-validation pass. Single-member `.fq.gz` files decode once via `libdeflate` with `MAP_POPULATE` and incremental `MADV_DONTNEED`; multi-member gzip files decode in parallel 16 MiB batches with an AVX2 header finder and fused parallel AVX2 newline indexing.
+2. **Exact algorithmic and SIMD acceleration**: Auto-adapter detection uses a pigeonhole 8-mer index over all 234 known adapters (exact for `floor(cmplen/16)` mismatches) and a single-pass parallel `NucTree` scan for de novo 10-mer seeds. Overlap analysis checks negative read-through offsets first on the 7/8 of pairs not sampled for insert size, verifying forward precedence only on a hit. Adapter matching uses AVX2 and a bit-parallel exact equivalent of `fastp 1.3.6`'s 1-indel scan. Base validation, Q15/Q20/Q30/GC/N counting and duplication hashing are fused and AVX2-vectorized.
+3. **Two-phase GPU duplication Bloom filter**: Moves `fastp`'s 1 GiB 2-table (`2 × 2³²`-bit) duplication Bloom filter onto GPU VRAM (~1,040 MiB additional peak VRAM, released before peak calling and SPP, with automatic CPU fallback when `< 6 GiB` VRAM is free). A two-phase kernel split eliminates same-batch relaxed-memory races between identical reads and removes ~1 GiB of host RSS.
+4. **Faster index upload and host transfers**: `Bt2Index::load` streams `.bt2` files into pinned double buffers with 4-thread `pread` overlapped with 12-mer LUT construction and maps `.4.bt2` lazily for SAM export only; `DeviceReads::upload` stages through pinned double buffers; `ReadBatch` uses default-initialized POD buffers to avoid single-threaded zero-fills.
+
+### Scientific agreement and provenance
+
+Across all four datasets (26,214,354 retained reads, 1,711,082,565 bases) and synthetic SE/PE/poly-G/Mint-ChIP/explicit-adapter suites:
+
+* Every retained read matched pinned `fastp 1.3.6 --thread 8` in order, normalized name, sequence, quality string, mate assignment and duplicate-selection quality sum (0 mismatches).
+* Every `fastp.json` scientific metric matched exactly: `summary.before_filtering`, `summary.after_filtering`, `filtering_result`, `singletons_discarded`, `adapter_cutting.{adapter_trimmed_reads,adapter_trimmed_bases,read1_adapter_sequence,read2_adapter_sequence}`, and the full 512-bin `insert_size` histogram (peak `192` on mouse PE, `50` on fly PE, `155` on Mint-ChIP prefixes).
+* `duplication.rate` matched `fastp 1.3.6` within `3 × 10⁻⁶` and was completely deterministic across all four measured rounds (`0.136777` mouse PE, `0.194751` mouse R1, `0.23543` dog SE, `0.0576609` fly PE).
+* Every timed round produced byte-identical peak files (`1` mouse peak, `27,873` dog broad peaks, `16,431` fly narrow peaks), byte-identical `per_peak_counts.tsv`, identical non-timing `metrics.json` fields (`815,447` / `859,164` / `1,381,568` / `7,276,951` usable fragments), and identical ToLC QC tier outcomes (`strict` on fly).
+* Native reports explicitly record `"trimmer": "nvichip"`, `"fastp_compat_version": "1.3.6"` and `"summary.fastp_version": "nvichip-2.0"` so provenance is never conflated with an external `fastp` binary.
+
 ## Streaming raw FASTQ through fastp
 
 We compared [streaming](docs/usage.md#trim-raw-reads) with writing compressed FASTQ between fastp and nvichip. Both paths used the same native fastp 1.3.6 and nvichip executables. Streaming overlapped trimming and raw input validation with index loading and GPU alignment.

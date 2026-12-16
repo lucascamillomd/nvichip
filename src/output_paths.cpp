@@ -70,7 +70,7 @@ void check_output_paths(std::span<const CliArgs> libraries) {
     }
     if (libraries.empty()) return;
     const auto& base = libraries.front();
-    if (base.fastp) input(base.fastp->executable, "the fastp executable");
+    if (base.fastp && !base.fastp->builtin) input(base.fastp->executable, "the fastp executable");
     input(base.manifest_path, "the batch manifest");
     input(base.peak.mask_bed_path, "the mask");
     for (const auto& path : base.contig_files) input(path, "a calling contig list");

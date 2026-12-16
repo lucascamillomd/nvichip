@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 
@@ -25,13 +26,49 @@ constexpr int16_t SCORE_NEG_INF        = -30000;
 
 // One set of device arrays per input mate, reused for all batches.
 struct DeviceReads {
+    static constexpr size_t STAGING_WINDOW = 8 << 20;
     size_t capacity;
     DeviceBuffer<uint32_t> offsets;
     DeviceBuffer<uint16_t> lengths;
     DeviceBuffer<uint8_t> seq, pen;
+    uint8_t* staging = nullptr;
+    cudaEvent_t done[2]{};
 
     explicit DeviceReads(size_t batch_size)
-        : capacity(batch_size * 160), offsets(batch_size), lengths(batch_size), seq(capacity), pen(capacity) {}
+        : capacity(batch_size * 160), offsets(batch_size), lengths(batch_size), seq(capacity), pen(capacity) {
+        auto rc = cudaMallocHost(&staging, 2 * STAGING_WINDOW);
+        if (rc == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            staging = nullptr;
+        } else {
+            cuda_check(rc, "allocate read upload staging");
+            for (auto& ev : done) cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "read upload event");
+        }
+    }
+
+    ~DeviceReads() {
+        for (auto ev : done) if (ev) cudaEventDestroy(ev);
+        if (staging) cudaFreeHost(staging);
+    }
+
+    DeviceReads(const DeviceReads&) = delete;
+    DeviceReads& operator=(const DeviceReads&) = delete;
+
+    void upload_bytes(void* dst, const void* src, size_t bytes, const char* label) {
+        if (!bytes) return;
+        if (!staging || bytes < (256 << 10)) {
+            cuda_check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), label);
+            return;
+        }
+        for (size_t off = 0, i = 0; off < bytes; off += STAGING_WINDOW, i ^= 1) {
+            const size_t n = std::min(STAGING_WINDOW, bytes - off);
+            uint8_t* buf = staging + i * STAGING_WINDOW;
+            cuda_check(cudaEventSynchronize(done[i]), label);
+            std::memcpy(buf, static_cast<const uint8_t*>(src) + off, n);
+            cuda_check(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + off, buf, n, cudaMemcpyHostToDevice), label);
+            cuda_check(cudaEventRecord(done[i]), label);
+        }
+    }
 
     void upload(const ReadBatch& batch) {
         if (batch.seq.size() > capacity) {
@@ -39,11 +76,11 @@ struct DeviceReads {
             seq.allocate(capacity);
             pen.allocate(capacity);
         }
-        cuda_check(cudaMemcpy(offsets, batch.offsets.data(), batch.count * sizeof(uint32_t), cudaMemcpyHostToDevice), "H2D offsets");
-        cuda_check(cudaMemcpy(lengths, batch.lengths.data(), batch.count * sizeof(uint16_t), cudaMemcpyHostToDevice), "H2D lengths");
+        upload_bytes(offsets, batch.offsets.data(), batch.count * sizeof(uint32_t), "H2D offsets");
+        upload_bytes(lengths, batch.lengths.data(), batch.count * sizeof(uint16_t), "H2D lengths");
         if (!batch.seq.empty()) {
-            cuda_check(cudaMemcpy(seq, batch.seq.data(), batch.seq.size(), cudaMemcpyHostToDevice), "H2D seq");
-            cuda_check(cudaMemcpy(pen, batch.pen.data(), batch.pen.size(), cudaMemcpyHostToDevice), "H2D pen");
+            upload_bytes(seq, batch.seq.data(), batch.seq.size(), "H2D seq");
+            upload_bytes(pen, batch.pen.data(), batch.pen.size(), "H2D pen");
         }
     }
 };

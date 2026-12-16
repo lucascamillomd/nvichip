@@ -6,8 +6,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits>
 #include <omp.h>
 
@@ -15,48 +18,99 @@ namespace nvichip {
 
 namespace {
 
-// Pipeline read-only index pages through two bounded page-locked buffers.
-// This lets the next CPU copy run while PCIe is transferring the current one.
-// Small indexes and systems without pinned memory use plain cudaMemcpy.
+struct UniqueFd {
+    int fd = -1;
+    explicit UniqueFd(const std::string& path) : fd(::open(path.c_str(), O_RDONLY)) {
+        if (fd < 0) throw std::runtime_error("Cannot open Bowtie2 index file: " + path);
+    }
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    ~UniqueFd() { if (fd >= 0) ::close(fd); }
+    size_t size(const std::string& path) const {
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 0)
+            throw std::runtime_error("Cannot stat Bowtie2 index file: " + path);
+        return static_cast<size_t>(st.st_size);
+    }
+};
+
+void pread_exact(int fd, void* dst, size_t bytes, size_t offset, const std::string& path) {
+    size_t done = 0;
+    while (done < bytes) {
+        ssize_t got = ::pread(fd, static_cast<uint8_t*>(dst) + done, bytes - done,
+                              static_cast<off_t>(offset + done));
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) continue;
+            throw std::runtime_error("Unexpected EOF reading " + path);
+        }
+        done += static_cast<size_t>(got);
+    }
+}
+
+// Pipeline read-only index files through two bounded page-locked buffers using
+// parallel pread. This avoids page-faulting gigabytes of mmap pages into host
+// RSS while keeping PCIe transfers saturated.
 struct IndexUploader {
     static constexpr size_t window = 8 << 20;
     uint8_t* staging = nullptr;
     cudaEvent_t done[2]{};
+    cudaStream_t stream = nullptr;
 
     ~IndexUploader() {
         for (auto event : done) if (event) cudaEventDestroy(event);
+        if (stream) cudaStreamDestroy(stream);
         if (staging) cudaFreeHost(staging);
     }
 
-    void copy(void* to, const void* from, size_t bytes) {
-        if (bytes >= 2 * window && !staging) {
-            auto rc = cudaMallocHost(&staging, 2 * window);
-            if (rc == cudaErrorMemoryAllocation) cudaGetLastError();
-            else {
-                cuda_check(rc, "allocate index upload buffers");
-                for (auto& event : done) cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "upload event");
-            }
+    void init() {
+        if (staging) return;
+        auto rc = cudaMallocHost(&staging, 2 * window);
+        if (rc == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return;
         }
-        if (!staging || bytes < 2 * window) {
-            cuda_check(cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice), "upload index");
+        cuda_check(rc, "allocate index upload buffers");
+        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "upload stream");
+        for (auto& event : done) cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "upload event");
+    }
+
+    void copy_fd(void* to, int fd, size_t file_offset, size_t bytes, const std::string& path) {
+        if (!bytes) return;
+        init();
+        if (!staging) {
+            std::vector<uint8_t> tmp(bytes);
+            pread_exact(fd, tmp.data(), bytes, file_offset, path);
+            cuda_check(cudaMemcpy(to, tmp.data(), bytes, cudaMemcpyHostToDevice), "upload index");
             return;
         }
         for (size_t offset = 0, i = 0; offset < bytes; offset += window, i ^= 1) {
             size_t n = std::min(window, bytes - offset);
             auto* buffer = staging + i * window;
             cuda_check(cudaEventSynchronize(done[i]), "wait for index buffer");
-            // Keep the host side of the double buffer ahead of the PCIe
-            // transfer even when one core cannot saturate the link.
-            constexpr size_t block = 512 << 10;
+            constexpr size_t block = 2 << 20;
             const int workers = std::min(4, omp_get_max_threads());
+            bool failed = false;
             #pragma omp parallel for schedule(static) num_threads(workers) if(n >= 2 * block)
             for (size_t pos = 0; pos < n; pos += block) {
-                std::memcpy(buffer + pos, static_cast<const uint8_t*>(from) + offset + pos, std::min(n - pos, block));
+                size_t chunk = std::min(n - pos, block);
+                size_t got = 0;
+                while (got < chunk) {
+                    ssize_t r = ::pread(fd, buffer + pos + got, chunk - got,
+                                        static_cast<off_t>(file_offset + offset + pos + got));
+                    if (r <= 0) {
+                        if (r < 0 && errno == EINTR) continue;
+                        #pragma omp atomic write
+                        failed = true;
+                        break;
+                    }
+                    got += static_cast<size_t>(r);
+                }
             }
-            cuda_check(cudaMemcpyAsync(static_cast<uint8_t*>(to) + offset, buffer, n, cudaMemcpyHostToDevice), "upload index chunk");
-            cuda_check(cudaEventRecord(done[i]), "record index transfer");
+            if (failed) throw std::runtime_error("Unexpected EOF reading " + path);
+            cuda_check(cudaMemcpyAsync(static_cast<uint8_t*>(to) + offset, buffer, n, cudaMemcpyHostToDevice, stream), "upload index chunk");
+            cuda_check(cudaEventRecord(done[i], stream), "record index transfer");
         }
-        cuda_check(cudaStreamSynchronize(nullptr), "finish index upload");
+        cuda_check(cudaStreamSynchronize(stream), "finish index upload");
     }
 };
 
@@ -146,6 +200,7 @@ void Bt2Index::release_gpu() {
     free_ptr(d_contig_seg_end_);
     free_ptr(d_contig_lengths_);
     reference_.reset();
+    reference_path_.clear();
     d_view_ = Bt2IndexDeviceView{};
 }
 
@@ -182,11 +237,14 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
                                  " (expected 6, 64-byte sides)");
     }
 
-    MappedFile bwt(p1);
-    MappedFile offsets(p2);
-    reference_ = std::make_unique<MappedFile>(p4);
+    UniqueFd bwt_fd(p1);
+    UniqueFd offsets_fd(p2);
+    UniqueFd ref_fd(p4);
+    const size_t bwt_size = bwt_fd.size(p1);
+    const size_t offsets_size = offsets_fd.size(p2);
+    const size_t ref_size = ref_fd.size(p4);
     if (len == 0 || len == UINT32_MAX || off_rate < 0 || off_rate >= 32 ||
-        ftab_chars < 1 || ftab_chars > 15 || !n_pat || n_pat > bwt.size() / 4) {
+        ftab_chars < 1 || ftab_chars > 15 || !n_pat || n_pat > bwt_size / 4) {
         throw std::runtime_error("Invalid or unsupported Bowtie2 header: " + p1);
     }
     length_ = len;
@@ -202,7 +260,7 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 
     uint32_t n_frag = 0;
     read_exact(f1, &n_frag, 1, p1);
-    if (!n_frag || n_frag > bwt.size() / 12) throw std::runtime_error("Invalid Bowtie2 segment count");
+    if (!n_frag || n_frag > bwt_size / 12) throw std::runtime_error("Invalid Bowtie2 segment count");
     std::vector<uint32_t> rstarts(static_cast<size_t>(n_frag) * 3u);
     read_exact(f1, rstarts.data(), rstarts.size(), p1);
 
@@ -239,7 +297,9 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
     const size_t num_sides = (uint64_t(bwt_len_) + 191) / 192;
     const size_t ebwt_bytes = num_sides * 64;
     const bool sentinel = bwt_len_ % 192 == 0;
-    const uint8_t* ebwt = bwt.range(static_cast<size_t>(f1.tellg()), ebwt_bytes);
+    const size_t ebwt_offset = static_cast<size_t>(f1.tellg());
+    if (ebwt_offset > bwt_size || ebwt_bytes > bwt_size - ebwt_offset)
+        throw std::runtime_error("Truncated Bowtie2 BWT array in " + p1);
     f1.seekg(ebwt_bytes, std::ios::cur);
     read_exact(f1, &z_off_, 1, p1);
     read_exact(f1, fchr_, 5, p1);
@@ -253,7 +313,10 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 
     const uint32_t ftab_len = (1u << (2 * ftab_chars)) + 1u;
     const uint32_t eftab_len = static_cast<uint32_t>(ftab_chars) * 2u;
-    bwt.range(static_cast<size_t>(f1.tellg()), size_t(ftab_len) * 4 + eftab_len * 4);
+    const size_t ftab_offset = static_cast<size_t>(f1.tellg());
+    const size_t ftab_total = size_t(ftab_len) * 4 + size_t(eftab_len) * 4;
+    if (ftab_offset > bwt_size || ftab_total > bwt_size - ftab_offset)
+        throw std::runtime_error("Truncated Bowtie2 ftab in " + p1);
     std::vector<uint32_t> ftab(ftab_len);
     std::vector<uint32_t> eftab(eftab_len);
     read_exact(f1, ftab.data(), ftab_len, p1);
@@ -300,14 +363,16 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 
     const size_t offs_len = (uint64_t(bwt_len_) + (1ull << off_rate_) - 1) >> off_rate_;
     const size_t ref4_bytes = (uint64_t(length_) + 3) >> 2;
-    uint32_t marker;
-    std::memcpy(&marker, offsets.range(0, 4), 4);
-    if (marker != 1 || offsets.size() != 4 + offs_len * 4 || reference_->size() != ref4_bytes)
+    uint32_t marker = 0;
+    if (offsets_size < 4) throw std::runtime_error("Inconsistent .1.bt2, .2.bt2 or .4.bt2 for " + prefix);
+    pread_exact(offsets_fd.fd, &marker, 4, 0, p2);
+    if (marker != 1 || offsets_size != 4 + offs_len * 4 || ref_size != ref4_bytes)
         throw std::runtime_error("Inconsistent .1.bt2, .2.bt2 or .4.bt2 for " + prefix);
+    reference_path_ = p4;
 
     cuda_check(cudaMalloc(&d_ebwt_, ebwt_bytes + (sentinel ? 64 : 0)), "malloc d_ebwt");
     IndexUploader upload;
-    upload.copy(d_ebwt_, ebwt, ebwt_bytes);
+    upload.copy_fd(d_ebwt_, bwt_fd.fd, ebwt_offset, ebwt_bytes, p1);
     if (sentinel) {
         // rank(row == bwt_len) lands just beyond the final full side.
         uint32_t last[16] = {};
@@ -334,8 +399,10 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 
     // Build 12-mer LUT on GPU (or keep 10-mer if disabled / ftab_chars != 10)
     uint32_t kmer_chars = static_cast<uint32_t>(ftab_chars);
+    DeviceBuffer<uint32_t> d_f10_lo, d_f10_hi;
     if (build_12mer_lut && ftab_chars == 10) {
-        DeviceBuffer<uint32_t> d_f10_lo(n_k10), d_f10_hi(n_k10);
+        d_f10_lo.allocate(n_k10);
+        d_f10_hi.allocate(n_k10);
         d_f10_lo.upload(ftab_lo.data(), n_k10);
         d_f10_hi.upload(ftab_hi.data(), n_k10);
 
@@ -349,7 +416,6 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
             d_f10_lo, d_f10_hi, d_kmer_lo_, d_kmer_hi_
         );
         cuda_check(cudaGetLastError(), "build_12mer_lut_kernel");
-        cuda_check(cudaDeviceSynchronize(), "sync build_12mer_lut");
         kmer_chars = 12;
     } else {
         cuda_check(cudaMalloc(&d_kmer_lo_, n_k10 * sizeof(uint32_t)), "malloc d_kmer_lo");
@@ -359,10 +425,11 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
     }
 
     cuda_check(cudaMalloc(&d_offs_, offs_len * sizeof(uint32_t)), "malloc d_offs");
-    upload.copy(d_offs_, offsets.data() + 4, offs_len * sizeof(uint32_t));
+    upload.copy_fd(d_offs_, offsets_fd.fd, 4, offs_len * sizeof(uint32_t), p2);
 
     cuda_check(cudaMalloc(&d_ref4_, ref4_bytes), "malloc d_ref4");
-    upload.copy(d_ref4_, reference_->data(), ref4_bytes);
+    upload.copy_fd(d_ref4_, ref_fd.fd, 0, ref4_bytes, p4);
+    cuda_check(cudaDeviceSynchronize(), "finish index load");
 
     d_view_.ebwt = d_ebwt_;
     d_view_.offs = d_offs_;
@@ -387,6 +454,7 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 }
 
 std::vector<uint8_t> Bt2Index::reference_bases(int32_t tid, int32_t start, int32_t span) const {
+    if (!reference_ && !reference_path_.empty()) reference_ = std::make_unique<MappedFile>(reference_path_);
     if (!reference_ || tid < 0 || uint32_t(tid) >= n_contigs() || start < 0 ||
         span <= 0 || int64_t(start) + span > contigs_[tid].length)
         throw std::runtime_error("SAM alignment falls outside the reference");

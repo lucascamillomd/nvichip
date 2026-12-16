@@ -67,13 +67,14 @@ Inputs and outputs
   --emit-cgf <path>         Save filtered calling fragments to compact .cgf binary
 
 Raw reads (optional, run and batch only)
-  --fastp EXE               Stream fastp 1.3.6 into alignment. One file per mate, Phred+33
-                            Eight fastp workers, Q15, 40%% unqualified, at most 5 Ns
-  --fastp-length N          Minimum retained length (35, or 20 for CUT&RUN and CUT&Tag)
-  --fastp-adapter VALUE     auto (default), none or an explicit read 1 adapter
-  --fastp-adapter2 SEQ      Read 2 adapter with explicit read 1 adapter
-  --fastp-poly-g MODE       auto (header, default), on or off
-  --fastp-front1 N --fastp-front2 N   Required mate prefixes for paired Mint-ChIP only
+  --trim                    Built-in fastp 1.3.6-compatible trimming, validation and QC reports.
+                            One regular file per mate, Phred+33, Q15, 40%% unqualified, <=5 Ns
+  --fastp EXE               Stream external fastp 1.3.6 into alignment (eight fastp workers)
+  --trim-length, --fastp-length N      Minimum retained length (35, or 20 for CUT&RUN and CUT&Tag)
+  --trim-adapter, --fastp-adapter VAL  auto (default), none or an explicit read 1 adapter
+  --trim-adapter2, --fastp-adapter2 S  Read 2 adapter with explicit read 1 adapter
+  --trim-poly-g, --fastp-poly-g MODE   auto (header, default), on or off
+  --trim-front1/--trim-front2 N        Required mate prefixes for paired Mint-ChIP (or --fastp-front1/2)
 
 Assay defaults
   --assay <name>            chip-seq | cut-and-run | cut-and-tag | mint-chip
@@ -293,25 +294,30 @@ CliArgs parse_cli(int argc, char** argv) {
         };
         if (arg == "-h" || arg == "--help") { print_usage(); std::exit(0); }
         else if (arg == "--assay") a.assay = need("--assay");
-        else if (arg == "--fastp" || arg.starts_with("--fastp-")) {
+        else if (arg == "--trim" || arg == "--fastp" || arg.starts_with("--fastp-") ||
+                 arg == "--trim-length" || arg == "--trim-front1" || arg == "--trim-front2" ||
+                 arg == "--trim-poly-g" || arg == "--trim-adapter" || arg == "--trim-adapter2") {
             if (a.subcmd != "run" && a.subcmd != "batch")
-                throw std::runtime_error("--fastp requires run or batch");
+                throw std::runtime_error(arg + " requires run or batch");
             if (!a.fastp) a.fastp.emplace();
             auto& f = *a.fastp;
-            if (arg == "--fastp") f.executable = need("--fastp");
-            else if (arg == "--fastp-length") {
+            if (arg == "--trim") f.builtin = true;
+            else if (arg == "--fastp") f.executable = need("--fastp");
+            else if (arg == "--fastp-length" || arg == "--trim-length") {
                 f.min_length = integer();
-                if (*f.min_length < 1 || *f.min_length > 512) throw std::runtime_error("Invalid --fastp-length");
-            } else if (arg == "--fastp-front1") f.front1 = integer();
-            else if (arg == "--fastp-front2") f.front2 = integer();
-            else if (arg == "--fastp-poly-g") {
-                f.poly_g = need("--fastp-poly-g");
+                if (*f.min_length < 1 || *f.min_length > 512) throw std::runtime_error("Invalid " + arg);
+            } else if (arg == "--fastp-front1" || arg == "--trim-front1") f.front1 = integer();
+            else if (arg == "--fastp-front2" || arg == "--trim-front2") f.front2 = integer();
+            else if (arg == "--fastp-poly-g" || arg == "--trim-poly-g") {
+                f.poly_g = need(arg.c_str());
                 if (f.poly_g != "auto" && f.poly_g != "on" && f.poly_g != "off")
-                    throw std::runtime_error("--fastp-poly-g expects auto, on or off");
-            } else if (arg == "--fastp-adapter" || arg == "--fastp-adapter2") {
-                auto& adapter = arg == "--fastp-adapter" ? f.adapter : f.adapter2;
+                    throw std::runtime_error(arg + " expects auto, on or off");
+            } else if (arg == "--fastp-adapter" || arg == "--fastp-adapter2" ||
+                       arg == "--trim-adapter" || arg == "--trim-adapter2") {
+                const bool is_r1 = arg == "--fastp-adapter" || arg == "--trim-adapter";
+                auto& adapter = is_r1 ? f.adapter : f.adapter2;
                 adapter = need(arg.c_str());
-                if (!(arg == "--fastp-adapter" && (adapter == "none" || adapter == "auto")) &&
+                if (!(is_r1 && (adapter == "none" || adapter == "auto")) &&
                     (adapter.size() < 4 || adapter.find_first_not_of("ACGT") != std::string::npos))
                     throw std::runtime_error("Invalid adapter sequence for " + arg);
             } else throw std::runtime_error("Unknown argument: " + arg);
@@ -667,7 +673,12 @@ CliArgs parse_cli(int argc, char** argv) {
         throw std::runtime_error("Control FASTQ options require run");
     if (a.subcmd == "batch" && (!a.se_files.empty() || a.align.paired || !a.assay.empty() || a.force_broad))
         throw std::runtime_error("Provide reads, assay and peak type in the batch manifest");
-    if (a.fastp && a.fastp->executable.empty()) throw std::runtime_error("Trimming options require --fastp EXE");
+    if (a.fastp) {
+        if (a.fastp->builtin && !a.fastp->executable.empty())
+            throw std::runtime_error("Choose either --trim or --fastp EXE");
+        if (!a.fastp->builtin && a.fastp->executable.empty())
+            throw std::runtime_error("Trimming options require --fastp EXE or --trim");
+    }
     return a;
 }
 

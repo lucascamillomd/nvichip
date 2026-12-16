@@ -6,20 +6,43 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace nvichip {
 
 struct FastpOptions;
 
+// Allocator that default-initializes trivially constructible POD elements on resize(),
+// avoiding single-threaded zero-fill before parallel overwrite.
+template<typename T, typename A = std::allocator<T>>
+class DefaultInitAlloc : public A {
+    using Traits = std::allocator_traits<A>;
+public:
+    using A::A;
+    template<typename U> struct rebind { using other = DefaultInitAlloc<U, typename Traits::template rebind_alloc<U>>; };
+    template<typename U>
+    void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
+        ::new (static_cast<void*>(ptr)) U;
+    }
+    template<typename U, typename... Args>
+    void construct(U* ptr, Args&&... args) {
+        Traits::construct(static_cast<A&>(*this), ptr, std::forward<Args>(args)...);
+    }
+};
+
+template<typename T>
+using FastVec = std::vector<T, DefaultInitAlloc<T>>;
+
 // A single mate batch in contiguous flat buffers (host memory, ready for H2D copy)
 struct ReadBatch {
     uint32_t count = 0;                // Number of reads in this batch
-    std::vector<uint32_t> offsets;     // [count] start offset in seq/pen
-    std::vector<uint16_t> lengths;     // [count] read length (validated before encoding)
-    std::vector<uint8_t>  seq;         // Packed bases: 0=A,1=C,2=G,3=T,4=N
-    std::vector<uint8_t>  pen;         // Precomputed Bowtie2 mismatch penalty per base [MN..MX]
-    std::vector<uint16_t> quality_sums; // sum of Phred qualities >= 15, for duplicate selection
+    FastVec<uint32_t> offsets;         // [count] start offset in seq/pen
+    FastVec<uint16_t> lengths;         // [count] read length (validated before encoding)
+    FastVec<uint8_t>  seq;             // Packed bases: 0=A,1=C,2=G,3=T,4=N
+    FastVec<uint8_t>  pen;             // Precomputed Bowtie2 mismatch penalty per base [MN..MX]
+    FastVec<uint16_t> quality_sums;    // sum of Phred qualities >= 15, for duplicate selection
     // Optional fields populated only when SAM output is enabled
     std::vector<std::string> names;
     std::vector<std::string> raw_seqs;
