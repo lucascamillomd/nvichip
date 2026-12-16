@@ -58,7 +58,7 @@ In end-to-end mode, if only one mate has too many exact hits to list, nvichip fi
 
 The [paired search in Bowtie2](https://github.com/BenLangmead/bowtie2/blob/v2.5.5/aligner_sw_driver.cpp#L2428-L2454) informed the threshold for competing alignments. Search order, tie breaking, gap placement and mapping quality can differ.
 
-With default end-to-end scoring, nvichip keeps competitors within four score points of a perfect pair when it calculates MAPQ. This reduces confidence in nearly identical copies. A single mismatch below Phred 30 can increase MAPQ relative to Bowtie2's scoring rule when both mates independently support the same placement and both score poorly at the alternative. Specifying `--score-min` bypasses these two adjustments. Overlapping mates that share a substitution can also support higher MAPQ. These checks preserve the alignment scores and mismatch tags. See the [known-origin tests](../BENCHMARKS.md#alignment-against-known-origins) for results at MAPQ 30.
+With default end-to-end scoring, nvichip keeps competitors within four score points of a perfect pair when it calculates MAPQ. This reduces confidence in nearly identical copies. A single mismatch below Phred 30 can increase MAPQ relative to Bowtie2's scoring rule when both mates independently support the same placement and both score poorly at the alternative. Specifying `--score-min` bypasses these two adjustments. Overlapping mates that share a substitution can also support higher MAPQ. These checks preserve the alignment scores and mismatch tags. See [alignment accuracy](../README.md#alignment-accuracy) for results at MAPQ 30.
 
 ## Filter and call peaks
 
@@ -77,7 +77,7 @@ Duplicate selection groups single reads by strand and 5' coordinate and pairs by
 - Narrow peaks use the paired fragment length or an estimated single-end extension. For dovetail pairs, the pileup uses the distance between aligned 5' ends. Overlap counts use the outer alignment span.
 - `--broad` selects broad peaks. The defaults for `run`, `batch` and `callpeaks` are genome-wide background, a second cutoff of 0.10 and a 2,000 bp extension for fixed pileups. Use `--broad-bg local` for local background.
 - Paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize` alone leaves this mode active. In `run`, `batch` or `callpeaks`, use `--broad-pileup fixed` to extend mate 1 instead. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans.
-- Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. See [length selection](../BENCHMARKS.md#single-end-fragment-length). Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
+- Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
 
 ### Trim raw reads
 
@@ -195,3 +195,13 @@ Counts use one-based retained row numbers. Peak IDs preserve the order before ma
 For paired-end peak calls, `peaks.median_span_bp` in `metrics.json` (or `NAME_metrics.json` for `callpeak`) reports the lower median of the selected treatment fragments. This includes fragments outside peaks and excludes controls. After filtering, duplicate handling and any depth sampling, sort the **observed outer spans** in bases and take zero-based index `(n - 1) // 2`. The calculation uses the stored span without adding the TLEN adjustment. For BAMPE input the reader stores the absolute template length as the span.
 
 This QC value does not affect peak calling. It is absent for single-end libraries, alignment-only runs and empty treatments, and is written only when positive.
+
+## Run the tests
+
+The tests use synthetic inputs and Python 3. `make test` needs a GPU. The alignment test needs `bowtie2-build`, and its refinement cases need HTSlib and `bowtie2` on `PATH`.
+
+```bash
+make test-host
+make -j4 test
+python3 tests/align_regression.py
+```
