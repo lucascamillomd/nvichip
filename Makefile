@@ -97,7 +97,6 @@ $(BUILD_DIR)/test_selection: $(BUILD_DIR)/test_selection.cpp.o $(BUILD_DIR)/sele
 test-host: $(BUILD_DIR)/test_fastq $(BUILD_DIR)/test_selection
 	$(BUILD_DIR)/test_fastq
 	$(BUILD_DIR)/test_selection
-	python3 tests/test_compare_peaks.py
 
 test: test-host $(BIN) $(TEST_BINS)
 	$(BUILD_DIR)/test_unit

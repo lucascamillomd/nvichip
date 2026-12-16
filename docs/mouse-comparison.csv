@@ -1,3 +1,0 @@
-mode,run,input_fragments,cpu_qc_s,nvichip_peaks,reference_peaks,intersection_bp,union_bp,exact_intervals,exact_summits
-single,SRR2922261,29291220,507.493,30194,30187,14913932,14945176,29386,30055
-paired,SRR6267315,9442493,1398.753,31,31,11508,11737,14,24

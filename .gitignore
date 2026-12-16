@@ -23,7 +23,6 @@ build/
 *.gappedPeak
 *.tsv
 *.json
-bench_out/
 __pycache__/
 *.pyc
 

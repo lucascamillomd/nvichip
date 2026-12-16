@@ -1,3 +1,0 @@
-quality_source,seed,read_length,prior_correct,prior_wrong,prior_rejected,nvichip_correct,nvichip_wrong,nvichip_rejected,bowtie2_correct,bowtie2_wrong,bowtie2_rejected
-SRR6267315,20261236,150,88008,1,11991,88259,1,11740,87784,0,12216
-SRR20789460,20261237,49,88286,33,11681,88307,24,11669,87944,34,12022
