@@ -67,10 +67,11 @@ def check_reads(work, mode, paired):
     assert next(first, None) is None and (not paired or next(second, None) is None)
 
 
-def check_native_report(original, native, singles, paired):
-    assert native["trimmer"] == "nvichip"
-    assert native["fastp_compat_version"] == "1.3.6"
-    assert native["summary"]["fastp_version"].startswith("nvichip-")
+def check_native_report(original, native, singles, paired, is_file_entry=False):
+    if not is_file_entry:
+        assert native["trimmer"] == "nvichip"
+        assert native["fastp_compat_version"] == "1.3.6"
+        assert native["summary"]["fastp_version"].startswith("nvichip-")
     assert native["summary"]["sequencing"] == original["summary"]["sequencing"]
     for stage in ("before_filtering", "after_filtering"):
         rs, ns = original["summary"][stage], native["summary"][stage]
@@ -89,6 +90,177 @@ def check_native_report(original, native, singles, paired):
         assert native["adapter_cutting"] == original["adapter_cutting"]
     else:
         assert "adapter_cutting" not in native
+
+
+def check_multifile_and_prefix(work, binary, fastp):
+    """Compare multi-file --trim, per-file poly-G (treat/control) and --trim-prefix against fastp 1.3.6."""
+    def run(*cmd):
+        result = subprocess.run(cmd, cwd=work, capture_output=True, timeout=120)
+        assert result.returncode == 0, (cmd, result.stderr.decode())
+
+    ref = (work / "ref.fa").read_text().splitlines()[1]
+    ad1, ad2 = ADAPTERS
+
+    # Build 3 SE treatment files + 2 SE control files with distinct headers, adapters, and poly-G tails.
+    def write_se_run(name, hdr, start_pos, adapter, n_reads, prefix=""):
+        with gzip.open(work / name, "wt") as out:
+            for i in range(n_reads):
+                pos = start_pos + (i % 160)
+                if i == 0:
+                    seq = prefix + ref[pos:pos + 38] + "G" * 22
+                elif i == 1:
+                    seq = prefix + "AC" + adapter + "A" * 25
+                elif i % 5 == 0 and adapter:
+                    seq = prefix + ref[pos:pos + 40] + adapter[:20]
+                else:
+                    seq = prefix + ref[pos:pos + 60]
+                seq = seq[:60 + len(prefix)]
+                qual = "I" * len(seq)
+                if i == 2:
+                    qual = "/" * 26 + "0" * (len(seq) - 26)
+                out.write(f"@{hdr}:{i}\n{seq}\n+\n{qual}\n")
+
+    se_treat = ["m_t0.fq.gz", "m_t1.fq.gz", "m_t2.fq.gz"]
+    se_ctrl = ["m_c0.fq.gz", "m_c1.fq.gz"]
+    write_se_run(se_treat[0], "SRR1", 10000, ad1, 200)
+    write_se_run(se_treat[1], "NS1", 10050, ad2, 200)
+    write_se_run(se_treat[2], "SRR2", 10100, "", 200)
+    write_se_run(se_ctrl[0], "NS9", 30000, ad1, 150)
+    write_se_run(se_ctrl[1], "SRR9", 35000, ad1, 150)
+
+    treat_pg = ["on", "off", "on"]
+    ctrl_pg = ["off", "on"]
+    t_pre, t_exp = [], []
+    for k, (fn, pg) in enumerate(zip(se_treat, treat_pg)):
+        out_fq = f"m_t{k}_trim.fq.gz"
+        out_js = f"m_t{k}_exp.json"
+        pg_flag = ["--trim_poly_g"] if pg == "on" else ["--disable_trim_poly_g"]
+        run(fastp, "-i", fn, "-o", out_fq, "--thread", "8", "--compression", "1",
+            "--qualified_quality_phred", "15", "--unqualified_percent_limit", "40",
+            "--n_base_limit", "5", "--length_required", "35",
+            "--adapter_sequence", ad1, *pg_flag, "--json", out_js, "--html", f"m_t{k}.html")
+        t_pre.append(out_fq)
+        t_exp.append(json.loads((work / out_js).read_bytes()))
+    c_pre, c_exp = [], []
+    for k, (fn, pg) in enumerate(zip(se_ctrl, ctrl_pg)):
+        out_fq = f"m_c{k}_trim.fq.gz"
+        out_js = f"m_c{k}_exp.json"
+        pg_flag = ["--trim_poly_g"] if pg == "on" else ["--disable_trim_poly_g"]
+        run(fastp, "-i", fn, "-o", out_fq, "--thread", "8", "--compression", "1",
+            "--qualified_quality_phred", "15", "--unqualified_percent_limit", "40",
+            "--n_base_limit", "5", "--length_required", "35",
+            "--adapter_sequence", ad1, *pg_flag, "--json", out_js, "--html", f"m_c{k}.html")
+        c_pre.append(out_fq)
+        c_exp.append(json.loads((work / out_js).read_bytes()))
+
+    for label, opts in (
+        ("mf_se_pre", ["-U", ",".join(t_pre), "--control-u", ",".join(c_pre)]),
+        ("mf_se_nat", ["-U", ",".join(se_treat), "--control-u", ",".join(se_ctrl),
+                       "--trim", "--trim-adapter", ad1,
+                       "--trim-poly-g", ",".join(treat_pg),
+                       "--control-trim-poly-g", ",".join(ctrl_pg)]),
+    ):
+        (work / label).mkdir(exist_ok=True)
+        run(binary, "run", "-x", "ref", *opts, "--batch-size", "127",
+            "-o", label, "-S", f"{label}/out.sam", "--emit-cgf", f"{label}/out.cgf")
+    assert scientific(work / "mf_se_pre/metrics.json") == scientific(work / "mf_se_nat/metrics.json")
+    for name in ("out.sam", "out.cgf", "per_peak_counts.tsv", "peaks.narrowPeak"):
+        assert (work / "mf_se_pre" / name).read_bytes() == (work / "mf_se_nat" / name).read_bytes(), name
+    nat_t = json.loads((work / "mf_se_nat/fastp.json").read_bytes())
+    nat_c = json.loads((work / "mf_se_nat/control.fastp.json").read_bytes())
+    assert len(nat_t["files"]) == 3 and len(nat_c["files"]) == 2
+    for exp, got in zip(t_exp, nat_t["files"]):
+        check_native_report(exp, got, 0, False, is_file_entry=True)
+    for exp, got in zip(c_exp, nat_c["files"]):
+        check_native_report(exp, got, 0, False, is_file_entry=True)
+
+    # Multi-file PE: 2 pairs with independent auto adapter detection, poly-G header decision, and insert-size sampling.
+    pe_r1, pe_r2, pe_t1, pe_t2, pe_exp, pe_singles = [], [], [], [], [], []
+    for k, (hdr, isize) in enumerate([("NS5", 80), ("SRR5", 86)]):
+        r1n, r2n = f"mp{k}_1.fq.gz", f"mp{k}_2.fq.gz"
+        t1n, t2n = f"mp{k}_t1.fq.gz", f"mp{k}_t2.fq.gz"
+        with gzip.open(work / r1n, "wt") as f1, gzip.open(work / r2n, "wt") as f2:
+            for i in range(1200):
+                pos = 15000 + (i % 150)
+                if i == 0:
+                    s1 = ref[pos:pos + 40] + "G" * 20
+                    s2 = rc(ref[pos + 20:pos + 80])
+                elif i % 10 == 0:
+                    sh = ref[pos:pos + 45]
+                    s1 = (sh + ad1)[:60]
+                    s2 = (rc(sh) + ad2)[:60]
+                else:
+                    frag = ref[pos:pos + isize]
+                    s1, s2 = frag[:60], rc(frag[isize - 60:isize])
+                q2 = "#" * 60 if i == 5 else "I" * 60
+                f1.write(f"@{hdr}:p{k}_{i}/1\n{s1}\n+\n{'I' * 60}\n")
+                f2.write(f"@{hdr}:p{k}_{i}/2\n{s2}\n+\n{q2}\n")
+        run(fastp, "-i", r1n, "-I", r2n, "-o", t1n, "-O", t2n,
+            "--unpaired1", f"mpu{k}_1.fq", "--unpaired2", f"mpu{k}_2.fq",
+            "--detect_adapter_for_pe", "--thread", "8", "--compression", "1",
+            "--qualified_quality_phred", "15", "--unqualified_percent_limit", "40",
+            "--n_base_limit", "5", "--length_required", "35",
+            "--json", f"mp{k}_exp.json", "--html", f"mp{k}_exp.html")
+        pe_r1.append(r1n); pe_r2.append(r2n)
+        pe_t1.append(t1n); pe_t2.append(t2n)
+        pe_exp.append(json.loads((work / f"mp{k}_exp.json").read_bytes()))
+        pe_singles.append(sum(len((work / f"mpu{k}_{m}.fq").read_bytes().splitlines()) // 4 for m in (1, 2)))
+
+    for label, opts in (
+        ("mf_pe_pre", ["-1", ",".join(pe_t1), "-2", ",".join(pe_t2)]),
+        ("mf_pe_nat", ["-1", ",".join(pe_r1), "-2", ",".join(pe_r2), "--trim"]),
+    ):
+        (work / label).mkdir(exist_ok=True)
+        run(binary, "run", "-x", "ref", *opts, "--batch-size", "127",
+            "-o", label, "-S", f"{label}/out.sam", "--emit-cgf", f"{label}/out.cgf")
+    assert scientific(work / "mf_pe_pre/metrics.json") == scientific(work / "mf_pe_nat/metrics.json")
+    for name in ("out.sam", "out.cgf", "per_peak_counts.tsv", "peaks.narrowPeak"):
+        assert (work / "mf_pe_pre" / name).read_bytes() == (work / "mf_pe_nat" / name).read_bytes(), name
+    nat_pe = json.loads((work / "mf_pe_nat/fastp.json").read_bytes())
+    assert len(nat_pe["files"]) == 2
+    for exp, got, sing in zip(pe_exp, nat_pe["files"], pe_singles):
+        check_native_report(exp, got, sing, True, is_file_entry=True)
+
+    # --trim-prefix GATC (SE treatment only; matches fastp --trim_front1 4 on treatment and normal fastp on control)
+    write_se_run("pfx_t0.fq.gz", "NS7", 20000, ad1, 200, prefix="GATC")
+    write_se_run("pfx_t1.fq.gz", "SRR7", 20050, ad1, 200, prefix="GATC")
+    pfx_pre, pfx_exp = [], []
+    for k in range(2):
+        out_fq = f"pfx_t{k}_trim.fq.gz"
+        out_js = f"pfx_t{k}_exp.json"
+        run(fastp, "-i", f"pfx_t{k}.fq.gz", "-o", out_fq, "--thread", "8", "--compression", "1",
+            "--qualified_quality_phred", "15", "--unqualified_percent_limit", "40",
+            "--n_base_limit", "5", "--length_required", "35", "--trim_front1", "4",
+            "--adapter_sequence", ad1, "--json", out_js, "--html", f"pfx_t{k}.html")
+        pfx_pre.append(out_fq)
+        pfx_exp.append(json.loads((work / out_js).read_bytes()))
+    run(fastp, "-i", se_ctrl[0], "-o", "pfx_c0_trim.fq.gz", "--thread", "8", "--compression", "1",
+        "--qualified_quality_phred", "15", "--unqualified_percent_limit", "40",
+        "--n_base_limit", "5", "--length_required", "35",
+        "--adapter_sequence", ad1, "--json", "pfx_c0_exp.json", "--html", "pfx_c0.html")
+    for label, opts in (
+        ("pfx_se_pre", ["-U", ",".join(pfx_pre), "--control-u", "pfx_c0_trim.fq.gz"]),
+        ("pfx_se_nat", ["-U", "pfx_t0.fq.gz,pfx_t1.fq.gz", "--control-u", se_ctrl[0],
+                        "--trim", "--trim-prefix", "GATC", "--trim-adapter", ad1]),
+    ):
+        (work / label).mkdir(exist_ok=True)
+        run(binary, "run", "-x", "ref", *opts, "--batch-size", "127",
+            "-o", label, "-S", f"{label}/out.sam", "--emit-cgf", f"{label}/out.cgf")
+    assert scientific(work / "pfx_se_pre/metrics.json") == scientific(work / "pfx_se_nat/metrics.json")
+    for name in ("out.sam", "out.cgf", "per_peak_counts.tsv", "peaks.narrowPeak"):
+        assert (work / "pfx_se_pre" / name).read_bytes() == (work / "pfx_se_nat" / name).read_bytes(), name
+    nat_pfx = json.loads((work / "pfx_se_nat/fastp.json").read_bytes())
+    assert nat_pfx["trim_prefix"] == "GATC" and len(nat_pfx["files"]) == 2
+    for exp, got in zip(pfx_exp, nat_pfx["files"]):
+        check_native_report(exp, got, 0, False, is_file_entry=True)
+    nat_pfx_c = json.loads((work / "pfx_se_nat/control.fastp.json").read_bytes())
+    assert "trim_prefix" not in nat_pfx_c
+    check_native_report(json.loads((work / "pfx_c0_exp.json").read_bytes()), nat_pfx_c["files"][0], 0, False, is_file_entry=True)
+    # Non-matching read stops with exact record number
+    (work / "bad_pfx.fq").write_text("@a\nGATC" + "A" * 40 + "\n+\n" + "I" * 44 + "\n@b\nTTTT" + "A" * 40 + "\n+\n" + "I" * 44 + "\n")
+    res = subprocess.run([binary, "run", "-x", "ref", "-U", "bad_pfx.fq", "--trim", "--trim-prefix", "GATC", "-o", "bad_pfx"],
+                         cwd=work, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 1 and "FASTQ record 2" in res.stderr, res.stderr
 
 
 def compare(work, binary, fastp, paired, settings, switches, *alignment,
@@ -197,6 +369,8 @@ def check(work, binary, fastp, test_external=True, test_native=True):
         result = subprocess.run([binary, "run", "-x", "ref", "-U", "corrupt.gz", *flag,
                                  "-o", "bad"], cwd=work, capture_output=True, timeout=30)
         assert result.returncode == 1 and not (work / "bad/metrics.json").exists(), result.stderr
+    if test_native:
+        check_multifile_and_prefix(work, binary, fastp)
     if not test_external:
         return
     # A producer can fail after writing valid data, or exit zero without a report.

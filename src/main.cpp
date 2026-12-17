@@ -371,6 +371,9 @@ std::vector<CliArgs> read_manifest(const CliArgs& base) {
         }
     }
     if (manifest.bad() || rows.empty()) throw std::runtime_error("Unreadable or empty manifest");
+    if (base.fastp && base.fastp->control_poly_g &&
+        std::none_of(rows.begin(), rows.end(), [](const CliArgs& r) { return !r.ctrl_se.empty() || !r.ctrl_r1.empty(); }))
+        throw std::runtime_error("--control-trim-poly-g requires control FASTQ inputs");
     return rows;
 }
 

@@ -542,12 +542,15 @@ struct FastqPipeline::Impl {
         const int requested = config.batch_size > 0 ? config.batch_size : 524288;
         capacity = second.empty() ? requested : std::min(requested, 262144);
         if (trim) {
-            if (first.size() != 1 || second.size() > 1)
-                throw std::runtime_error("--fastp requires one FASTQ file per mate");
-            if (trim->builtin)
-                native_trim = std::make_unique<NativeTrimStream>(*trim, config, first.front(), paired ? second.front() : "");
-            else
+            if (trim->builtin) {
+                if (first.empty() || (!second.empty() && first.size() != second.size()))
+                    throw std::runtime_error("--trim requires matching non-empty FASTQ file lists");
+                native_trim = std::make_unique<NativeTrimStream>(*trim, config, first, second);
+            } else {
+                if (first.size() != 1 || second.size() > 1)
+                    throw std::runtime_error("--fastp requires one FASTQ file per mate");
                 fastp = std::make_unique<FastpStream>(*trim, config, first.front(), paired ? second.front() : "");
+            }
         } else if (!paired)
             single = std::make_unique<FastqReader>(first, config.mismatch_max, config.mismatch_min,
                                                     config.emit_sam, config.threads, config.input);

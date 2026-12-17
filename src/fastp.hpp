@@ -10,7 +10,9 @@ struct FastpOptions {
     bool builtin = false;
     std::string executable;
     std::string adapter = "auto", adapter2;
-    std::string poly_g = "auto";
+    std::vector<std::string> poly_g = {"auto"};
+    std::optional<std::vector<std::string>> control_poly_g;
+    std::string prefix;
     std::optional<int> front1, front2, min_length;
     std::filesystem::path report, html;
 };

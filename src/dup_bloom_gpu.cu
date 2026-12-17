@@ -128,6 +128,12 @@ public:
         }
     }
 
+    void reset() override {
+        cuda_check(cudaMemsetAsync(d_bits_, 0, TOTAL_VRAM_BYTES, stream_), "reset dup bloom table");
+        cuda_check(cudaMemsetAsync(d_dup_count_, 0, sizeof(unsigned long long), stream_), "reset dup counter");
+        total_ = 0;
+    }
+
     uint64_t total_reads() const override { return total_; }
 
     uint64_t duplicate_reads() const override {

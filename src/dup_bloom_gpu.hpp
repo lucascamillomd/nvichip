@@ -18,6 +18,7 @@ class DupBloom {
 public:
     virtual ~DupBloom() = default;
     virtual void add_batch(const DupHashPair* hashes, size_t count) = 0;
+    virtual void reset() = 0;
     virtual uint64_t total_reads() const = 0;
     virtual uint64_t duplicate_reads() const = 0;
     double rate() const {
