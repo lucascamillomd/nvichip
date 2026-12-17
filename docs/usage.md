@@ -88,30 +88,33 @@ Use `--trim` (recommended) or `--fastp EXE` only for raw input. Without either f
 
 ```bash
 # Built-in fastp 1.3.6-compatible trimming (recommended, no external fastp needed)
-nvichip run -x genome -1 raw_R1.fq.gz -2 raw_R2.fq.gz \
-  --trim --assay chip-seq --trim-poly-g off -p 8 -o paired
-nvichip run -x genome -U raw.fq.gz \
-  --trim --assay cut-and-run --trim-adapter none -p 8 -o single
+nvichip run -x genome -1 run1_R1.fq.gz,run2_R1.fq.gz -2 run1_R2.fq.gz,run2_R2.fq.gz \
+  --control-1 ctrl_R1.fq.gz --control-2 ctrl_R2.fq.gz \
+  --trim --assay chip-seq --trim-poly-g on,off --control-trim-poly-g off -p 8 -o paired
+nvichip run -x genome -U raw1.fq.gz,raw2.fq.gz \
+  --trim --trim-prefix GATC --assay chip-seq -p 8 -o barcoded
 
 # External fastp 1.3.6 streaming (requires nlohmann-json3-dev at build time)
 nvichip run -x genome -1 raw_R1.fq.gz -2 raw_R2.fq.gz \
   --fastp /path/to/fastp --assay chip-seq --fastp-poly-g off -o paired
 ```
 
-Both modes apply the same fastp 1.3.6 filtering rules (Phred 15, at most 40% unqualified bases, at most five Ns), eight-worker paired insert-size sampling (`(pair_index / 1000) % 8 == 0`), and strict raw input validation over every record, including discarded mates. The GPU aligns retained reads as batches arrive.
+Both modes apply the same fastp 1.3.6 filtering rules (Phred 15, at most 40% unqualified bases, at most five Ns), eight-worker paired insert-size sampling (`(pair_index / 1000) % 8 == 0`), and strict raw input validation over every record, including discarded mates. With `--trim`, each comma-separated file or R1/R2 pair is trimmed as its own independent fastp run (own auto-adapter detection, poly-G decision, duplication estimate and insert-size sampling) before all retained reads enter alignment as one library. The GPU aligns retained reads as batches arrive.
 
 | Setting (`--trim-*` or `--fastp-*`) | Behavior |
 |---|---|
 | `--trim-length N` / `--fastp-length N` | Default 35 bases, or 20 for CUT&RUN and CUT&Tag |
-| `--trim-adapter auto` / `--fastp-adapter auto` | Default single-end detection or paired detection (`--detect_adapter_for_pe`) |
+| `--trim-adapter auto` / `--fastp-adapter auto` | Default single-end detection or paired detection (`--detect_adapter_for_pe`), run independently per file/pair |
 | `--trim-adapter none` / `--fastp-adapter none` | Disable adapter trimming |
 | `--trim-adapter SEQ` / `--fastp-adapter SEQ` | Explicit uppercase ACGT sequence. Optionally add `--trim-adapter2 SEQ` / `--fastp-adapter2 SEQ` for R2 |
-| `--trim-poly-g auto` / `--fastp-poly-g auto` | Default decision from the instrument header. Use `on` or `off` to force a policy |
+| `--trim-poly-g MODE[,...]` / `--fastp-poly-g MODE` | Default `auto` (from each file's instrument header), `on` or `off`. With `--trim`, supply one value for all treatment files or one per file (e.g. `on,off,on`) |
+| `--control-trim-poly-g MODE[,...]` | Separate poly-G mode(s) for control FASTQ file(s). Required when control reads are present and `--trim-poly-g` specifies a per-file list |
+| `--trim-prefix SEQ` | Built-in `--trim`, single-end treatment only. Verifies every treatment read starts with uppercase ACGT `SEQ` (failing with the 1-based record number if not), then removes it before poly-G, adapter and quality/length filtering (like `fastp --trim_front1`) |
 | `--trim-front1 N --trim-front2 N` | Required only for paired Mint-ChIP (or `--fastp-front1 N --fastp-front2 N`). Supply both prefix lengths, including any zero |
 
-Use one regular, four-line Phred+33 FASTQ or FASTQ.gz per mate, with reads up to 512 bases. `-U` always means single-end. Prepare split runs, interleaved input, barcode extraction and other protocols separately with fastp, then omit `--trim` and `--fastp`. Integrated trimming is incompatible with stdin, additional trimming (`-5`/`-3`), skipping (`-s`), read limits (`-u`), `--phred64`, `--refine-peaks` and `--peaks-only`.
+Supply regular, four-line Phred+33 FASTQ or FASTQ.gz files with reads up to 512 bases. `--trim` accepts comma-separated multi-run file lists per mate (`-U`, `-1`/`-2`, `--control-u`, `--control-1`/`--control-2` and `batch` manifests); external `--fastp EXE` requires one regular file per mate. `-U` always means single-end. Prepare interleaved input or other protocols separately with fastp, then omit `--trim` and `--fastp`. Integrated trimming is incompatible with stdin, additional trimming (`-5`/`-3`), skipping (`-s`), read limits (`-u`), `--phred64`, `--refine-peaks` and `--peaks-only`.
 
-Controls must also be raw and share the treatment's trim settings. A batch uses the same flags for all rows, with length defaults resolved per assay. Run separate commands when settings differ. For each library, nvichip writes `fastp.html` and `fastp.json`, with a `control.` prefix for control reports. The JSON keeps fastp's summary, filtering, duplication, insert-size and adapter-cutting fields and adds `singletons_discarded`. Only intact pairs enter alignment. No trimmed FASTQ is saved. Check the exit status before using any output.
+Controls must also be raw and share the treatment's trim settings except `--trim-prefix` (treatment only) and `--control-trim-poly-g` (separate control poly-G policy). A batch uses the same flags for all rows, with length defaults resolved per assay. Run separate commands when settings differ. For each library, nvichip writes `fastp.html` and `fastp.json`, with a `control.` prefix for control reports. The JSON keeps fastp's summary, filtering, duplication, insert-size and adapter-cutting fields, adds `singletons_discarded`, and with `--trim` records complete per-file read counts, resolved poly-G decisions and trimming statistics under `files[]` (and in the HTML report table). Only intact pairs enter alignment. No trimmed FASTQ is saved. Check the exit status before using any output.
 
 The external eight-worker fastp duplication estimate can vary slightly between independent runs on identical inputs; `--trim` uses a deterministic two-phase Bloom filter. nvichip always calculates alignment duplicate counts separately from aligned fragments. To run the optional integration test, put fastp 1.3.6 and `bowtie2-build` on `PATH` and run `python3 tests/test_fastp.py --binary build/nvichip --mode native` (or `--mode both` when built with `nlohmann-json3-dev`).
 

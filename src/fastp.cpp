@@ -118,8 +118,9 @@ std::vector<std::string> command(const FastpOptions& opt, const std::string& fir
         args.insert(args.end(), {"--adapter_sequence", opt.adapter});
         if (!opt.adapter2.empty()) args.insert(args.end(), {"--adapter_sequence_r2", opt.adapter2});
     } else if (!second.empty()) args.push_back("--detect_adapter_for_pe");
-    if (opt.poly_g == "on") args.push_back("--trim_poly_g");
-    if (opt.poly_g == "off") args.push_back("--disable_trim_poly_g");
+    const std::string_view poly_g = opt.poly_g.empty() ? std::string_view("auto") : std::string_view(opt.poly_g.front());
+    if (poly_g == "on") args.push_back("--trim_poly_g");
+    if (poly_g == "off") args.push_back("--disable_trim_poly_g");
     return args;
 }
 

@@ -15,6 +15,11 @@ std::optional<FastpOptions> fastp_options(const CliArgs& a, bool control) {
         const fs::path dir(a.outdir);
         options->report = dir / (control ? "control.fastp.json" : "fastp.json");
         options->html = dir / (control ? "control.fastp.html" : "fastp.html");
+        if (control) {
+            options->prefix.clear();
+            if (options->control_poly_g) options->poly_g = *options->control_poly_g;
+            options->control_poly_g.reset();
+        }
     }
     return options;
 }

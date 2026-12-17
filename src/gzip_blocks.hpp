@@ -62,6 +62,7 @@ class GzipBlocks {
     size_t single_pos = 0;
     size_t single_advised = 0;
     bool single_active = false;
+    bool probed_single_ = false;
 
     void release_single() noexcept {
         if (single_buf) {
@@ -87,20 +88,18 @@ class GzipBlocks {
         return n;
     }
 
-    bool try_single_member() {
+    bool try_single_member(bool allow_zlib = false) {
 #ifdef NVICHIP_LIBDEFLATE
+        (void)allow_zlib;
         constexpr size_t MAX_COMPRESSED = 512ULL << 20;
         constexpr size_t MAX_UNCOMPRESSED = 1536ULL << 20;
         if (pos != 0 || !mapping || mapping_size < 18 || mapping_size > MAX_COMPRESSED) return false;
         const auto* data = mapping->data();
         uint32_t isize = 0;
         std::memcpy(&isize, data + mapping_size - 4, sizeof(isize));
-        if (isize < mapping_size || isize > MAX_UNCOMPRESSED) return false;
-        int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef MAP_POPULATE
-        mmap_flags |= MAP_POPULATE;
-#endif
-        void* mem = mmap(nullptr, isize, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
+        if (isize == 0 || (mapping_size > (64ULL << 10) && isize < mapping_size) || isize > MAX_UNCOMPRESSED)
+            return false;
+        void* mem = mmap(nullptr, isize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) return false;
         std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>
             decoder(libdeflate_alloc_decompressor(), &libdeflate_free_decompressor);
@@ -121,7 +120,39 @@ class GzipBlocks {
         if (pos == mapping_size) mapping.reset();
         return true;
 #else
-        return false;
+        if (!allow_zlib) return false;
+        constexpr size_t MAX_COMPRESSED = 256ULL << 20;
+        constexpr size_t MAX_UNCOMPRESSED = 768ULL << 20;
+        if (pos != 0 || !mapping || mapping_size < 18 || mapping_size > MAX_COMPRESSED) return false;
+        const auto* data = mapping->data();
+        uint32_t isize = 0;
+        std::memcpy(&isize, data + mapping_size - 4, sizeof(isize));
+        if (isize == 0 || (mapping_size > (64ULL << 10) && isize < mapping_size) || isize > MAX_UNCOMPRESSED)
+            return false;
+        void* mem = mmap(nullptr, isize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) return false;
+        z_stream s{};
+        s.next_in = const_cast<Bytef*>(data);
+        s.avail_in = static_cast<uInt>(mapping_size);
+        s.next_out = reinterpret_cast<Bytef*>(mem);
+        s.avail_out = static_cast<uInt>(isize);
+        bool ok = false;
+        if (inflateInit2(&s, 16 + MAX_WBITS) == Z_OK) {
+            ok = (inflate(&s, Z_FINISH) == Z_STREAM_END && s.avail_in == 0 && s.avail_out == 0);
+            inflateEnd(&s);
+        }
+        if (!ok) {
+            munmap(mem, isize);
+            return false;
+        }
+        single_buf = static_cast<char*>(mem);
+        single_size = isize;
+        single_pos = 0;
+        single_advised = 0;
+        single_active = true;
+        pos = mapping_size;
+        mapping.reset();
+        return true;
 #endif
     }
 
@@ -164,22 +195,24 @@ public:
     }
 
     // Zero-copy view for callers that can consume an entire single-member buffer directly.
-    std::optional<std::pair<const char*, size_t>> whole_single_member() {
+    std::optional<std::pair<const char*, size_t>> whole_single_member(bool allow_zlib = false) {
         if (!single_active) {
-            if (!mapping || mapping_size <= (1ULL << 20)) return {};
+            if (!mapping || mapping_size < 18) return {};
             const auto* data = mapping->data();
-            if (find_gzip_header(data + 18, (1ULL << 20) - 18, data) != nullptr) return {};
-            if (!try_single_member()) return {};
+            const size_t probe_len = std::min<size_t>(mapping_size, 1ULL << 20);
+            if (probe_len > 18 && find_gzip_header(data + 18, probe_len - 18, data) != nullptr) return {};
+            probed_single_ = true;
+            if (!try_single_member(allow_zlib)) return {};
         }
         if (!single_buf || pos != mapping_size) return {};
         return std::make_pair(static_cast<const char*>(single_buf), single_size);
     }
 
     void advise_single_consumed(size_t consumed) noexcept {
-        if (!single_buf) return;
+        if (!single_buf || single_size <= (256ULL << 20)) return;
         const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
         const size_t aligned = std::min(consumed, single_size) & ~(page - 1);
-        if (aligned >= single_advised + (8 << 20)) {
+        if (aligned >= single_advised + (64ULL << 20)) {
             madvise(single_buf + single_advised, aligned - single_advised, MADV_DONTNEED);
             single_advised = aligned;
         }
@@ -192,6 +225,7 @@ public:
             if (pos == mapping_size) return 0;
             return {};
         }
+        if (pos == 0 && probed_single_) return {};
         if (pos == mapping_size) return 0;
         const auto* data = mapping->data();
         size_t cursor = pos, total = 0;

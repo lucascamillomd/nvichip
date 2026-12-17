@@ -328,7 +328,7 @@ void test_native_trim(const Inputs& in) {
     FastpOptions opt;
     opt.builtin = true;
     opt.adapter = ad1;
-    opt.poly_g = "auto";
+    opt.poly_g = {"auto"};
     opt.min_length = 35;
     opt.report = in.dir / "se.fastp.json";
     opt.html = in.dir / "se.fastp.html";
@@ -387,7 +387,7 @@ void test_native_trim(const Inputs& in) {
     pe_opt.builtin = true;
     pe_opt.adapter = ad1;
     pe_opt.adapter2 = ad2;
-    pe_opt.poly_g = "off";
+    pe_opt.poly_g = {"off"};
     pe_opt.min_length = 35;
     pe_opt.report = in.dir / "pe.fastp.json";
     pe_opt.html = in.dir / "pe.fastp.html";
@@ -481,6 +481,519 @@ void test_native_trim(const Inputs& in) {
         while (pipe.next(io)) {}
     }, "gzip");
 }
+
+void test_native_trim_multifile_and_prefix(const Inputs& in) {
+    const string ad1 = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA";
+    const string ad2 = "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT";
+    const string frag40 = "TGCATGCATGCATGCATGCAACGTTGCATGCATGCATGCA";
+    const string frag50 = "ACGTACGTACGTACGTTGCATGCATGCATGCATGCAACGTTGCATGCTAA";
+
+    auto make_rand_seq = [](uint64_t seed, int len) {
+        static constexpr char B[4] = {'A', 'C', 'G', 'T'};
+        string s(static_cast<size_t>(len), 'A');
+        uint64_t x = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        for (int i = 0; i < len; ++i) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            s[static_cast<size_t>(i)] = B[(x * 2685821657736338717ULL) >> 62];
+        }
+        return s;
+    };
+
+    // 1. Multi-file SE: independent auto-adapter detection, per-file poly-G (auto & explicit list),
+    //    independent duplication Bloom filter, empty file in list, exact equivalence to per-file runs.
+    string se_a, se_b, se_c;
+    // File A: @NS header (auto poly-G ON), 10200 reads, 15% with ad1 (auto-detected as ad1), plus poly-G tail
+    for (int i = 0; i < 10200; ++i) {
+        string seq = make_rand_seq(1000 + i, 60);
+        if (i == 0) seq = frag40 + string(20, 'G');
+        else if (i % 7 == 0) seq = make_rand_seq(1000 + i, 40) + ad1.substr(0, 20);
+        se_a += record("NS1:a" + std::to_string(i), seq, string(60, 'I'));
+    }
+    // File B: @SRR header (auto poly-G OFF), 10200 reads, 15% with ad2 (auto-detected as ad2), plus poly-G tail
+    for (int i = 0; i < 10200; ++i) {
+        string seq = make_rand_seq(50000 + i, 60);
+        if (i == 0) seq = frag40 + string(20, 'G');
+        else if (i % 7 == 0) seq = make_rand_seq(50000 + i, 40) + ad2.substr(0, 20);
+        se_b += record("SRR1:b" + std::to_string(i), seq, string(60, 'I'));
+    }
+    // File C: @NS header, 10200 clean reads (no adapter detected), plus poly-G tail
+    for (int i = 0; i < 10200; ++i) {
+        string seq = make_rand_seq(90000 + i, 60);
+        if (i == 0) seq = frag40 + string(20, 'G');
+        se_c += record("NS2:c" + std::to_string(i), seq, string(60, 'I'));
+    }
+    const auto fa = in.write("mf_a.fq.gz", se_a, "wb");
+    const auto fb = in.write("mf_b.fq.gz", se_b, "wb");
+    const auto fc = in.write("mf_c.fq.gz", se_c, "wb");
+    const auto f_empty = in.write("mf_empty.fq", "");
+
+    auto collect_se = [&](const std::vector<string>& paths, const FastpOptions& opt, AlignConfig cfg) {
+        FastqPipeline pipe(cfg, paths, {}, &opt);
+        double io = 0;
+        std::vector<std::pair<string, string>> out;
+        while (const auto* b = pipe.next(io)) {
+            for (uint32_t i = 0; i < b->first.count; ++i)
+                out.emplace_back(b->first.names[i], b->first.raw_seqs[i]);
+        }
+        return out;
+    };
+
+    AlignConfig cfg;
+    cfg.emit_sam = true;
+    cfg.threads = 4;
+    cfg.batch_size = 4096;
+
+    // Auto poly-G & auto adapter across 4 files (including an empty file)
+    FastpOptions mf_opt;
+    mf_opt.builtin = true;
+    mf_opt.adapter = "auto";
+    mf_opt.poly_g = {"auto"};
+    mf_opt.min_length = 35;
+    mf_opt.report = in.dir / "mf_auto.json";
+    mf_opt.html = in.dir / "mf_auto.html";
+    auto mf_reads = collect_se({fa, f_empty, fb, fc}, mf_opt, cfg);
+
+    // Compare against running each file independently and concatenating!
+    std::vector<std::pair<string, string>> concat_reads;
+    for (const auto& p : {fa, f_empty, fb, fc}) {
+        FastpOptions one = mf_opt;
+        one.report = in.dir / "one.json";
+        one.html = in.dir / "one.html";
+        auto part = collect_se({p}, one, cfg);
+        concat_reads.insert(concat_reads.end(), part.begin(), part.end());
+    }
+    check(mf_reads == concat_reads, "multi-file SE must match independent per-file runs exactly");
+    // Verify file 0 (NS -> poly-G ON) trimmed read 0 to 37 bp, file 2 (SRR -> poly-G OFF) kept 60 bp,
+    // file 3 (NS -> poly-G ON) trimmed read 0 to 37 bp.
+    check(mf_reads[0].first == "NS1:a0" && mf_reads[0].second == frag40.substr(0, 37), "file 0 auto poly-G ON");
+    check(mf_reads[10200].first == "SRR1:b0" && mf_reads[10200].second.size() == 60, "file 2 auto poly-G OFF");
+    check(mf_reads[20400].first == "NS2:c0" && mf_reads[20400].second == frag40.substr(0, 37), "file 3 auto poly-G ON");
+    {
+        std::ifstream jf(mf_opt.report);
+        string text((std::istreambuf_iterator<char>(jf)), {});
+        check(text.find("\"files\": [") != string::npos, "multi-file report missing files array");
+        check(text.find("\"read1_adapter_sequence\": \"" + ad1 + "\"") != string::npos, "file 0 detected ad1");
+        check(text.find("\"read1_adapter_sequence\": \"" + ad2 + "\"") != string::npos, "file 2 detected ad2");
+        check(text.find("\"read1_adapter_sequence\": \"multiple\"") != string::npos, "top-level multiple adapters");
+        check(text.find("\"input1\": \"" + f_empty + "\"") != string::npos, "empty file reported in files array");
+        check(fs::file_size(mf_opt.html) > 0, "multi-file HTML report");
+    }
+
+    // Per-file explicit poly-G override: off,on,off (inverts every file's header!)
+    FastpOptions pg_opt = mf_opt;
+    pg_opt.poly_g = {"off", "on", "off"};
+    pg_opt.report = in.dir / "mf_pg.json";
+    pg_opt.html = in.dir / "mf_pg.html";
+    auto pg_reads = collect_se({fa, fb, fc}, pg_opt, cfg);
+    check(pg_reads[0].second.size() == 60, "per-file poly-g off overrode @NS");
+    check(pg_reads[10200].second == frag40.substr(0, 37), "per-file poly-g on overrode @SRR");
+    check(pg_reads[20400].second.size() == 60, "per-file poly-g off overrode @NS on file 2");
+
+    // Independent per-file duplication Bloom filter: identical unique reads in two files -> 0% dup in each!
+    string dup_data;
+    for (int i = 0; i < 200; ++i)
+        dup_data += record("r" + std::to_string(i), make_rand_seq(777 + i, 60), string(60, 'I'));
+    const auto dup0 = in.write("dup0.fq", dup_data);
+    const auto dup1 = in.write("dup1.fq", dup_data);
+    FastpOptions dup_opt;
+    dup_opt.builtin = true;
+    dup_opt.adapter = "none";
+    dup_opt.poly_g = {"off"};
+    dup_opt.min_length = 35;
+    dup_opt.report = in.dir / "dup.json";
+    dup_opt.html = in.dir / "dup.html";
+    collect_se({dup0, dup1}, dup_opt, cfg);
+    {
+        std::ifstream jf(dup_opt.report);
+        string text((std::istreambuf_iterator<char>(jf)), {});
+        // Every duplication rate (top-level and both files) must be 0!
+        size_t pos = 0;
+        int rate_count = 0;
+        while ((pos = text.find("\"rate\": ", pos)) != string::npos) {
+            check(text.compare(pos, 10, "\"rate\": 0\n") == 0, "per-file Bloom filter leaked across files");
+            ++rate_count;
+            pos += 8;
+        }
+        check(rate_count == 3, "expected top-level + 2 per-file duplication rates");
+    }
+
+    // 2. Multi-file PE: independent insert-size sampling reset per file, independent poly-G, exact concat match.
+    //    Each pair has 1500 pairs so Pair 1 would sample 0 pairs if frag_idx didn't reset per file!
+    string pe0_1, pe0_2, pe1_1, pe1_2;
+    for (int i = 0; i < 1500; ++i) {
+        string frag80 = make_rand_seq(100000 + i, 80);
+        string s1 = frag80.substr(0, 60);
+        string s2 = rc_seq(frag80.substr(20, 60));
+        if (i == 0) s1 = frag40 + string(20, 'G');
+        pe0_1 += record("NS1:p0_" + std::to_string(i) + "/1", s1, string(60, 'I'));
+        pe0_2 += record("NS1:p0_" + std::to_string(i) + "/2", s2, string(60, 'I'));
+
+        string frag85 = make_rand_seq(200000 + i, 85);
+        string t1 = frag85.substr(0, 60);
+        string t2 = rc_seq(frag85.substr(25, 60));
+        if (i == 0) t1 = frag40 + string(20, 'G');
+        string q2 = (i == 1) ? string(60, '#') : string(60, 'I'); // 1 singleton in pair 1
+        pe1_1 += record("SRR1:p1_" + std::to_string(i) + "/1", t1, string(60, 'I'));
+        pe1_2 += record("SRR1:p1_" + std::to_string(i) + "/2", t2, q2);
+    }
+    const auto p0_1 = in.write("mp0_1.fq.gz", pe0_1, "wb");
+    const auto p0_2 = in.write("mp0_2.fq.gz", pe0_2, "wb");
+    const auto p1_1 = in.write("mp1_1.fq.gz", pe1_1, "wb");
+    const auto p1_2 = in.write("mp1_2.fq.gz", pe1_2, "wb");
+
+    AlignConfig pe_cfg = cfg;
+    pe_cfg.paired = true;
+    FastpOptions mpe_opt;
+    mpe_opt.builtin = true;
+    mpe_opt.adapter = ad1;
+    mpe_opt.adapter2 = ad2;
+    mpe_opt.poly_g = {"auto"};
+    mpe_opt.min_length = 35;
+    mpe_opt.report = in.dir / "mpe.json";
+    mpe_opt.html = in.dir / "mpe.html";
+
+    auto collect_pe = [&](const std::vector<string>& r1, const std::vector<string>& r2, const FastpOptions& opt) {
+        FastqPipeline pipe(pe_cfg, r1, r2, &opt);
+        double io = 0;
+        std::vector<std::tuple<string, string, string>> out;
+        while (const auto* b = pipe.next(io)) {
+            check(b->first.count == b->second.count, "multi-file PE mate batch counts");
+            for (uint32_t i = 0; i < b->first.count; ++i)
+                out.emplace_back(b->first.names[i], b->first.raw_seqs[i], b->second.raw_seqs[i]);
+        }
+        return out;
+    };
+
+    auto mpe_reads = collect_pe({p0_1, p1_1}, {p0_2, p1_2}, mpe_opt);
+    std::vector<std::tuple<string, string, string>> mpe_concat;
+    for (int k = 0; k < 2; ++k) {
+        FastpOptions one = mpe_opt;
+        one.report = in.dir / ("mpe_one" + std::to_string(k) + ".json");
+        one.html = in.dir / ("mpe_one" + std::to_string(k) + ".html");
+        auto part = collect_pe({k == 0 ? p0_1 : p1_1}, {k == 0 ? p0_2 : p1_2}, one);
+        mpe_concat.insert(mpe_concat.end(), part.begin(), part.end());
+    }
+    check(mpe_reads == mpe_concat, "multi-file PE must match independent per-file runs exactly");
+    check(mpe_reads.size() == 2999, "multi-file PE total retained pairs");
+    check(std::get<1>(mpe_reads[0]) == frag40.substr(0, 37), "PE pair 0 auto poly-G ON");
+    check(std::get<1>(mpe_reads[1500]).size() == 60, "PE pair 1 auto poly-G OFF");
+    {
+        std::ifstream jf(mpe_opt.report);
+        string text((std::istreambuf_iterator<char>(jf)), {});
+        check(text.find("\"peak\": 80") != string::npos, "PE pair 0 insert_size peak 80");
+        check(text.find("\"peak\": 85") != string::npos, "PE pair 1 insert_size peak 85 (proves per-file sampling reset)");
+        check(text.find("\"singletons_discarded\": 1") != string::npos, "PE pair 1 singleton count");
+    }
+
+    // 3. --trim-prefix SEQ (single-end, strips before poly-G/adapter/filtering, fails with exact record number)
+    string pref_a, pref_b;
+    // Normal + adapter after prefix
+    pref_a += record("NS1:p0", "GATC" + frag40 + ad1.substr(0, 16), string(60, 'I'));
+    // Low quality ONLY inside the 4-bp prefix (////): must PASS after stripping prefix, like fastp --trim_front1 4
+    pref_a += record("NS1:p1", "GATC" + frag50.substr(0, 40), "////" + string(40, 'I'));
+    // Poly-G tail after prefix (60 bp raw -> 56 bp after prefix -> poly-G trimmed to 37 bp)
+    pref_a += record("NS1:p2", "GATC" + frag40 + string(16, 'G'), string(60, 'I'));
+    // Adapter dimer after prefix (GATC + AC + adapter)
+    pref_a += record("NS1:p3", "GATCAC" + ad1 + string(21, 'A'), string(60, 'I'));
+    // Read of exact length 4 matching prefix -> rlen == 0 -> too_short_reads
+    pref_a += record("NS1:p4", "GATC", "IIII");
+    // Second file
+    pref_b += record("NS1:p5", "GATC" + frag50, string(54, 'I'));
+    const auto pa_file = in.write("pref_a.fq.gz", pref_a, "wb");
+    const auto pb_file = in.write("pref_b.fq.gz", pref_b, "wb");
+
+    FastpOptions pref_opt;
+    pref_opt.builtin = true;
+    pref_opt.adapter = ad1;
+    pref_opt.poly_g = {"auto"};
+    pref_opt.prefix = "GATC";
+    pref_opt.min_length = 35;
+    pref_opt.report = in.dir / "pref.json";
+    pref_opt.html = in.dir / "pref.html";
+
+    auto pref_reads = collect_se({pa_file, pb_file}, pref_opt, cfg);
+    check(pref_reads.size() == 4, "prefix kept count");
+    check(pref_reads[0].second == frag40, "prefix stripped before adapter trim");
+    check(pref_reads[1].second == frag50.substr(0, 40), "prefix stripped before quality filter");
+    check(pref_reads[2].second == frag40.substr(0, 37), "prefix stripped before poly-G trim");
+    check(pref_reads[3].second == frag50, "prefix stripped in second file");
+    {
+        std::ifstream jf(pref_opt.report);
+        string text((std::istreambuf_iterator<char>(jf)), {});
+        check(text.find("\"trim_prefix\": \"GATC\"") != string::npos, "trim_prefix in JSON");
+        check(text.find("\"total_reads\": 6") != string::npos, "before_filtering total reads");
+        check(text.find("\"total_bases\": 282") != string::npos, "before_filtering includes prefix bases");
+        check(text.find("\"adapter_dimer_reads\": 1") != string::npos, "prefix dimer count");
+        check(text.find("\"too_short_reads\": 1") != string::npos, "prefix exact-length read fails too_short");
+    }
+
+    // Prefix of GGGG followed by 6 Gs (10 Gs raw, 6 Gs after strip -> must NOT trigger 10-bp poly-G trim!)
+    const string g4_data = record("NS1:g4", "GGGG" + frag40.substr(0, 35) + "GGGGGG", string(45, 'I'));
+    const auto g4_file = in.write("g4.fq", g4_data);
+    FastpOptions g4_opt = pref_opt;
+    g4_opt.prefix = "GGGG";
+    g4_opt.adapter = "none";
+    g4_opt.poly_g = {"on"};
+    g4_opt.report = in.dir / "g4.json";
+    g4_opt.html = in.dir / "g4.html";
+    auto g4_reads = collect_se({g4_file}, g4_opt, cfg);
+    check(g4_reads.size() == 1 && g4_reads[0].second == frag40.substr(0, 35) + "GGGGGG",
+          "prefix GGGG must be stripped before poly-G check");
+
+    // Prefix mismatch errors: exact 1-based record number in file 1, file 2, short read, and parallel chunk!
+    const auto bad_r1 = in.write("bad_p1.fq", record("r1", "GATT" + frag40, string(44, 'I')));
+    expect_error([&] { collect_se({bad_r1}, pref_opt, cfg); }, "FASTQ record 1");
+
+    const auto bad_short = in.write("bad_pshort.fq", record("r1", "GATC" + frag40, string(44, 'I')) +
+                                                     record("r2", "GAT", "III"));
+    expect_error([&] { collect_se({bad_short}, pref_opt, cfg); }, "FASTQ record 2");
+
+    const auto bad_file2 = in.write("bad_pf2.fq", record("r1", "GATC" + frag40, string(44, 'I')) +
+                                                  record("r2", "GATC" + frag40, string(44, 'I')) +
+                                                  record("r3", "TGCA" + frag40, string(44, 'I')));
+    expect_error([&] { collect_se({pa_file, bad_file2}, pref_opt, cfg); }, "bad_pf2.fq (FASTQ record 3)");
+
+    // Deterministic earliest failing record in a large parallel chunk (> 4096 reads with multiple bad records)
+    string par_bad;
+    for (int i = 1; i <= 5000; ++i) {
+        string pfx = (i == 17 || i == 4500) ? "TTTT" : "GATC";
+        par_bad += record("r" + std::to_string(i), pfx + frag40, string(44, 'I'));
+    }
+    const auto par_bad_file = in.write("par_bad.fq", par_bad);
+    expect_error([&] { collect_se({par_bad_file}, pref_opt, cfg); }, "FASTQ record 17");
+
+    // 4. Async streaming gzip stress test (> 300 KiB compressed to trigger double-buffered async reader)
+    //    Compare plain vs gzipped SE and PE outputs bit-for-bit!
+    string big1, big2;
+    big1.reserve(4000000);
+    big2.reserve(4000000);
+    for (int i = 0; i < 16000; ++i) {
+        string frag = make_rand_seq(500000 + i, 110);
+        string s1 = frag.substr(0, 80);
+        string s2 = rc_seq(frag.substr(30, 80));
+        if (i % 19 == 0) {
+            string sh = make_rand_seq(600000 + i, 45);
+            s1 = (sh + ad1 + "AA").substr(0, 80);
+            s2 = (rc_seq(sh) + ad2 + "TT").substr(0, 80);
+        }
+        big1 += record("NS1:big" + std::to_string(i) + "/1", s1, string(80, 'I'));
+        big2 += record("NS1:big" + std::to_string(i) + "/2", s2, string(80, 'I'));
+    }
+    const auto big1_plain = in.write("big1.fq", big1);
+    const auto big2_plain = in.write("big2.fq", big2);
+    const auto big1_gz = in.write("big1.fq.gz", big1, "wb1");
+    const auto big2_gz = in.write("big2.fq.gz", big2, "wb1");
+    FastpOptions big_opt = mpe_opt;
+    big_opt.report = in.dir / "big_plain.json";
+    big_opt.html = in.dir / "big_plain.html";
+    auto res_plain = collect_pe({big1_plain}, {big2_plain}, big_opt);
+    big_opt.report = in.dir / "big_gz.json";
+    big_opt.html = in.dir / "big_gz.html";
+    auto res_gz = collect_pe({big1_gz}, {big2_gz}, big_opt);
+    check(res_plain == res_gz && res_plain.size() == 16000, "async streaming PE gzip must match plain mmap bit-for-bit");
+
+    // 5. Reference scalar fastp verification across diverse adapter lengths, 1-indel, tails,
+    //    poly-G boundaries, and paired overlaps (verifying vertical AVX2 == scalar fastp 1.3.6).
+    auto ref_trim_adapter = [](string& seq, const string& ad) -> bool {
+        const int rlen = static_cast<int>(seq.size());
+        const int alen = static_cast<int>(ad.size());
+        if (alen < 4) return false;
+        int start = (alen >= 16) ? -4 : (alen >= 12) ? -3 : (alen >= 8) ? -2 : 0;
+        int found_pos = 0;
+        bool found = false;
+        for (int pos = start; pos < rlen - 4; ++pos) {
+            const int cmplen = std::min(rlen - pos, alen);
+            const int allowed = cmplen / 8;
+            int mm = 0;
+            if (pos < 0) {
+                for (int i = -pos; i < cmplen; ++i) mm += (ad[i] != seq[i + pos]);
+            } else {
+                for (int i = 0; i < cmplen; ++i) mm += (ad[i] != seq[pos + i]);
+            }
+            if (mm <= allowed) { found_pos = pos; found = true; break; }
+        }
+        auto match1ins = [](const char* ins, const char* norm, int cmplen, int lim) {
+            if (lim < 0 || cmplen < 2) return false;
+            for (int k = 1; k < cmplen; ++k) {
+                int mm = 0;
+                for (int i = 0; i < k; ++i) mm += (ins[i] != norm[i]);
+                for (int i = k; i < cmplen; ++i) mm += (ins[i + 1] != norm[i]);
+                if (mm <= lim) return true;
+            }
+            return false;
+        };
+        if (!found) {
+            for (int pos = 0; pos < rlen - 5; ++pos) {
+                const int cmplen = std::min(rlen - pos - 1, alen);
+                if (match1ins(seq.data(), ad.data(), cmplen, cmplen / 8 - 1)) { found_pos = pos; found = true; break; }
+            }
+        }
+        if (!found) {
+            for (int pos = 0; pos < rlen - 4; ++pos) {
+                const int cmplen = std::min(rlen - pos, alen - 1);
+                if (match1ins(ad.data(), seq.data(), cmplen, cmplen / 8 - 1)) { found_pos = pos; found = true; break; }
+            }
+        }
+        if (!found) return false;
+        seq.resize(found_pos < 0 ? 0 : static_cast<size_t>(found_pos));
+        return true;
+    };
+    auto ref_trim_polyg = [](string& seq) {
+        int rlen = static_cast<int>(seq.size());
+        int mm = 0, i = 0, first_g = rlen - 1;
+        for (i = 0; i < rlen; ++i) {
+            if (seq[rlen - i - 1] != 'G') ++mm;
+            else first_g = rlen - i - 1;
+            if (mm > 5 || (mm > (i + 1) / 8 && i >= 9)) break;
+        }
+        if (i >= 10) seq.resize(static_cast<size_t>(first_g));
+    };
+
+    const std::vector<string> test_adapters = {
+        "AGATC",                                                              // 5 bp (< 8)
+        "AGATCGGA",                                                           // 8 bp
+        "AGATCGGAAGAG",                                                       // 12 bp
+        "AGATCGGAAGAGCAC",                                                    // 15 bp (< 16)
+        "AGATCGGAAGAGCACA",                                                   // 16 bp
+        "AGATCGGAAGAGCACACGTC",                                               // 20 bp
+        "AGATCGGAAGAGCACACGTCTGAACTCCAGTC",                                   // 32 bp
+        ad1,                                                                  // 33 bp (TruSeq)
+        "CTGTCTCTTATACACATCTCCGAGCCCACGAGAC",                                 // 34 bp (Nextera)
+        ad1 + "CGTACGTACGTACGT",                                              // 48 bp
+        ad1 + ad2.substr(0, 25),                                              // 58 bp (tail max_allowed > 6)
+        ad1 + ad2.substr(0, 31),                                              // 64 bp
+        ad1 + ad2 + "ACGTAG"                                                  // 72 bp (> 64)
+    };
+    for (size_t ai = 0; ai < test_adapters.size(); ++ai) {
+        const string& ad = test_adapters[ai];
+        string fq_in;
+        std::vector<std::pair<string, string>> expected;
+        for (int r = 0; r < 180; ++r) {
+            const int rlen = 40 + (r * 13) % 130;
+            string s = make_rand_seq(700000 + ai * 1000 + r, rlen);
+            // Plant diverse adapter hits: internal, overlapped full_end, 3' tails 5..35, neg offsets -4..-1, 1-ins, poly-G
+            if (r % 8 == 1 && rlen > 50) {
+                int pos = 36 + (r % (rlen - 40));
+                for (int k = 0; k < static_cast<int>(ad.size()) && pos + k < rlen; ++k) s[pos + k] = ad[k];
+                if (pos + 2 < rlen) s[pos + 2] = (s[pos + 2] == 'A') ? 'C' : 'A';
+            } else if (r % 8 == 2 && rlen > 45) {
+                int tail = 5 + (r % 30);
+                int pos = rlen - tail;
+                for (int k = 0; k < tail && k < static_cast<int>(ad.size()); ++k) s[pos + k] = ad[k];
+                if (tail >= 8 && (r % 16 == 2)) s[pos + 1] = (s[pos + 1] == 'A') ? 'C' : 'A';
+            } else if (r % 8 == 3 && rlen > 50) {
+                string planted = ad.substr(0, 3) + "T" + ad.substr(3);
+                for (size_t k = 0; k < planted.size() && k < s.size(); ++k) s[k] = planted[k];
+            } else if (r % 8 == 4 && rlen > 50) {
+                int glen = 9 + (r % 12);
+                for (int k = 0; k < glen; ++k) s[rlen - 1 - k] = 'G';
+                if (r % 16 == 4) s[rlen - 3] = 'A';
+                if (r % 16 == 12) { s[rlen - 3] = 'A'; s[rlen - 6] = 'C'; }
+            } else if (r % 8 == 5 && ad.size() >= 8) {
+                int soff = 1 + (r % std::min<int>(4, static_cast<int>(ad.size()) - 4));
+                for (size_t k = 0; k + static_cast<size_t>(soff) < ad.size() && k < s.size(); ++k)
+                    s[k] = ad[k + static_cast<size_t>(soff)];
+            } else if (r % 8 == 6 && rlen > static_cast<int>(ad.size()) + 1) {
+                // Plant right at full_end (tests overlapped vertical tail)
+                int pos = rlen - static_cast<int>(ad.size()) - (r % 3);
+                if (pos >= 0) {
+                    for (size_t k = 0; k < ad.size() && pos + static_cast<int>(k) < rlen; ++k)
+                        s[pos + k] = ad[k];
+                }
+            }
+            string nm = "e" + std::to_string(r);
+            fq_in += record(nm, s, string(s.size(), 'I'));
+            string exp = s;
+            ref_trim_polyg(exp);
+            ref_trim_adapter(exp, ad);
+            if (static_cast<int>(exp.size()) >= 35) expected.emplace_back(nm, exp);
+        }
+        const auto ef = in.write("edge_" + std::to_string(ai) + ".fq", fq_in);
+        FastpOptions eo;
+        eo.builtin = true;
+        eo.adapter = ad;
+        eo.poly_g = {"on"};
+        eo.min_length = 35;
+        eo.report = in.dir / ("edge_" + std::to_string(ai) + ".json");
+        eo.html = in.dir / ("edge_" + std::to_string(ai) + ".html");
+        auto got = collect_se({ef}, eo, cfg);
+        check(got == expected, "SIMD trim_by_sequence / trim_poly_g disagreed with scalar fastp reference");
+    }
+
+    // Paired overlap scalar fastp reference check (positive/negative offsets, 5 vs 6 mismatches, varied lengths)
+    auto ref_overlap = [&](const string& s1, const string& s2) -> std::tuple<bool, int, int> {
+        const int l1 = static_cast<int>(s1.size()), l2 = static_cast<int>(s2.size());
+        const string rc2 = rc_seq(s2);
+        for (int off = 0; off < l1 - 30; ++off) {
+            int ov = std::min(l1 - off, l2);
+            int lim = std::min(5, static_cast<int>(ov * 0.20));
+            int pref = std::min(ov, 50);
+            int mm = 0;
+            for (int i = 0; i < pref; ++i) mm += (s1[off + i] != rc2[i]);
+            if (mm <= lim) return {true, off, ov};
+        }
+        for (int neg = (l1 > 30 ? 1 : 0); neg < l2 - 30; ++neg) {
+            int ov = std::min(l1, l2 - neg);
+            int lim = std::min(5, static_cast<int>(ov * 0.20));
+            int pref = std::min(ov, 50);
+            int mm = 0;
+            for (int i = 0; i < pref; ++i) mm += (s1[i] != rc2[neg + i]);
+            if (mm <= lim) return {true, -neg, ov};
+        }
+        return {false, 0, 0};
+    };
+    string ov_r1, ov_r2;
+    std::vector<std::tuple<string, string, string>> ov_expected;
+    for (int r = 0; r < 1500; ++r) {
+        const int rlen = 45 + (r % 115);
+        string s1, s2;
+        if (r % 4 == 0) {
+            // Negative overlap (read-through into adapter): insert length 35..rlen-5
+            int ins = 35 + (r % std::max(1, rlen - 40));
+            string frag = make_rand_seq(800000 + r, ins);
+            s1 = (frag + make_rand_seq(810000 + r, rlen)).substr(0, static_cast<size_t>(rlen));
+            s2 = (rc_seq(frag) + make_rand_seq(820000 + r, rlen)).substr(0, static_cast<size_t>(rlen));
+            // Introduce 0..6 mismatches to stress the exact 5-mismatch boundary
+            int nm = r % 7;
+            for (int m = 0; m < nm && m * 4 < ins; ++m) {
+                char& c = s1[m * 4];
+                c = (c == 'A') ? 'C' : 'A';
+            }
+        } else if (r % 4 == 1) {
+            // Positive overlap: insert length rlen + 1 .. 2*rlen - 32
+            int ins = rlen + 1 + (r % std::max(1, rlen - 33));
+            string frag = make_rand_seq(830000 + r, ins);
+            s1 = frag.substr(0, static_cast<size_t>(rlen));
+            s2 = rc_seq(frag.substr(static_cast<size_t>(ins - rlen), static_cast<size_t>(rlen)));
+        } else {
+            s1 = make_rand_seq(840000 + r, rlen);
+            s2 = make_rand_seq(850000 + r, rlen);
+        }
+        string nm = "ov" + std::to_string(r);
+        ov_r1 += record(nm + "/1", s1, string(s1.size(), 'I'));
+        ov_r2 += record(nm + "/2", s2, string(s2.size(), 'I'));
+        auto [hit, off, ov] = ref_overlap(s1, s2);
+        string e1 = s1, e2 = s2;
+        if (hit && off < 0) {
+            e1.resize(static_cast<size_t>(std::min(static_cast<int>(e1.size()), ov)));
+            e2.resize(static_cast<size_t>(std::min(static_cast<int>(e2.size()), ov)));
+        }
+        if (e1.size() >= 35 && e2.size() >= 35) ov_expected.emplace_back(nm, e1, e2);
+    }
+    const auto ov1_f = in.write("ov1.fq", ov_r1);
+    const auto ov2_f = in.write("ov2.fq", ov_r2);
+    FastpOptions ov_opt;
+    ov_opt.builtin = true;
+    ov_opt.adapter = "auto";
+    ov_opt.poly_g = {"off"};
+    ov_opt.min_length = 35;
+    ov_opt.report = in.dir / "ov.json";
+    ov_opt.html = in.dir / "ov.html";
+    auto ov_got = collect_pe({ov1_f}, {ov2_f}, ov_opt);
+    check(ov_got == ov_expected, "SIMD analyze_overlap disagreed with scalar fastp reference");
+}
 } // namespace
 
 int main() {
@@ -496,6 +1009,7 @@ int main() {
         test_interleaved(in);
         test_replay(in);
         test_native_trim(in);
+        test_native_trim_multifile_and_prefix(in);
         std::cout << "[PASS] FASTQ decoding, file integrity and paired reads\n";
         return 0;
     } catch (const std::exception& e) {
