@@ -232,82 +232,6 @@ inline uint32_t hsum32_avx2(__m256i v) {
 }
 #endif
 
-inline void dup_hash_accumulate(const char* seq, uint32_t len, uint32_t pos_offset,
-                                uint32_t& h0, uint32_t& h1) {
-    const auto& tbl = dup_tables();
-    const uint32_t* p0 = tbl.prime0;
-    const uint32_t* p1 = tbl.prime1;
-    const uint8_t* bv = tbl.base_val;
-    uint32_t s0 = h0, s1 = h1;
-    uint32_t i = 0;
-
-#ifdef __AVX2__
-    if (len >= 16) {
-        auto acc0 = _mm256_setzero_si256();
-        auto acc1 = _mm256_setzero_si256();
-
-        auto accum8 = [&](__m128i bytes8, uint32_t base_pos) {
-            const auto bv32 = _mm256_cvtepu8_epi32(bytes8);
-            const uint32_t idx = base_pos & 511u;
-            const auto vp0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + idx));
-            const auto vp1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + idx));
-            acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(vp0, bv32));
-            acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(vp1, bv32));
-        };
-
-        if (len >= 32) {
-            const auto vA = _mm256_set1_epi8('A');
-            const auto vC = _mm256_set1_epi8('C');
-            const auto vG = _mm256_set1_epi8('G');
-            const auto vT = _mm256_set1_epi8('T');
-            const auto cOther = _mm256_set1_epi8(13);
-            const auto cA = _mm256_set1_epi8(7);
-            const auto cC = _mm256_set1_epi8(74);
-            const auto cG = _mm256_set1_epi8(31);
-            const auto cT = _mm256_set1_epi8(static_cast<char>(222));
-            for (; i + 32 <= len; i += 32) {
-                const auto sv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(seq + i));
-                auto mapped = cOther;
-                mapped = _mm256_blendv_epi8(mapped, cA, _mm256_cmpeq_epi8(sv, vA));
-                mapped = _mm256_blendv_epi8(mapped, cC, _mm256_cmpeq_epi8(sv, vC));
-                mapped = _mm256_blendv_epi8(mapped, cG, _mm256_cmpeq_epi8(sv, vG));
-                mapped = _mm256_blendv_epi8(mapped, cT, _mm256_cmpeq_epi8(sv, vT));
-                const __m128i lo = _mm256_castsi256_si128(mapped);
-                const __m128i hi = _mm256_extracti128_si256(mapped, 1);
-                accum8(lo, pos_offset + i);
-                accum8(_mm_srli_si128(lo, 8), pos_offset + i + 8);
-                accum8(hi, pos_offset + i + 16);
-                accum8(_mm_srli_si128(hi, 8), pos_offset + i + 24);
-            }
-        }
-        if (i + 16 <= len) {
-            const auto sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(seq + i));
-            auto mapped = _mm_set1_epi8(13);
-            mapped = _mm_blendv_epi8(mapped, _mm_set1_epi8(7), _mm_cmpeq_epi8(sv, _mm_set1_epi8('A')));
-            mapped = _mm_blendv_epi8(mapped, _mm_set1_epi8(74), _mm_cmpeq_epi8(sv, _mm_set1_epi8('C')));
-            mapped = _mm_blendv_epi8(mapped, _mm_set1_epi8(31), _mm_cmpeq_epi8(sv, _mm_set1_epi8('G')));
-            mapped = _mm_blendv_epi8(mapped, _mm_set1_epi8(static_cast<char>(222)), _mm_cmpeq_epi8(sv, _mm_set1_epi8('T')));
-            accum8(mapped, pos_offset + i);
-            accum8(_mm_srli_si128(mapped, 8), pos_offset + i + 8);
-            i += 16;
-        }
-        s0 += hsum32_avx2(acc0);
-        s1 += hsum32_avx2(acc1);
-    }
-#endif
-    for (; i < len; ++i) {
-        const uint32_t pos = pos_offset + i;
-        const uint32_t val = static_cast<uint32_t>(bv[static_cast<uint8_t>(seq[i])]);
-        const uint32_t idx = pos & 511u;
-        s0 += p0[idx] * val;
-        s1 += p1[idx] * val;
-    }
-    s0 += tbl.pos_sum0[pos_offset + len] - tbl.pos_sum0[pos_offset];
-    s1 += tbl.pos_sum1[pos_offset + len] - tbl.pos_sum1[pos_offset];
-    h0 = s0;
-    h1 = s1;
-}
-
 // ---------------------------------------------------------------------------
 // Fast raw FASTQ record reader (zero-copy mmap / single-member libdeflate /
 // parallel multi-member GzipBlocks / strict multi-member zlib fallback).
@@ -443,31 +367,34 @@ inline size_t parse_records_parallel(const char* base, size_t& pos, size_t end,
         return static_cast<uint32_t>(len);
     };
 
+    // Work is split into nthreads parts, not by thread number, because OpenMP may
+    // deliver a smaller team (OMP_THREAD_LIMIT, OMP_DYNAMIC).
     #pragma omp parallel num_threads(nthreads)
     {
-        const int tid = omp_get_thread_num();
-        auto& loc = scratch.thread_nl[tid];
-        loc.clear();
-        const size_t s = (len * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
-        const size_t e = (len * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
-        if (loc.capacity() < (e - s) / 32) loc.reserve((e - s) / 32);
-        size_t i = s;
+        #pragma omp for schedule(static, 1)
+        for (int tid = 0; tid < nthreads; ++tid) {
+            auto& loc = scratch.thread_nl[tid];
+            loc.clear();
+            const size_t s = (len * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+            const size_t e = (len * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+            if (loc.capacity() < (e - s) / 32) loc.reserve((e - s) / 32);
+            size_t i = s;
 #ifdef __AVX2__
-        const auto vnl = _mm256_set1_epi8('\n');
-        for (; i + 32 <= e; i += 32) {
-            const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i));
-            uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl)));
-            while (m) {
-                loc.push_back(static_cast<uint32_t>(i + static_cast<uint32_t>(__builtin_ctz(m))));
-                m &= m - 1u;
+            const auto vnl = _mm256_set1_epi8('\n');
+            for (; i + 32 <= e; i += 32) {
+                const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i));
+                uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl)));
+                while (m) {
+                    loc.push_back(static_cast<uint32_t>(i + static_cast<uint32_t>(__builtin_ctz(m))));
+                    m &= m - 1u;
+                }
+            }
+#endif
+            for (; i < e; ++i) {
+                if (buf[i] == '\n') loc.push_back(static_cast<uint32_t>(i));
             }
         }
-#endif
-        for (; i < e; ++i) {
-            if (buf[i] == '\n') loc.push_back(static_cast<uint32_t>(i));
-        }
 
-        #pragma omp barrier
         #pragma omp single
         {
             for (int t = 0; t < nthreads; ++t) off[t + 1] = off[t] + scratch.thread_nl[t].size();
@@ -481,51 +408,55 @@ inline size_t parse_records_parallel(const char* base, size_t& pos, size_t end,
             }
         }
 
-        if (!truncated && n_recs > 0) {
-            RawRec* dst = out.data() + start_size;
-            auto emit_boundary = [&](size_t r) {
-                auto set_line = [&](size_t lidx, const char*& ptr, uint32_t& llen) {
-                    const uint32_t ls = (lidx == 0) ? 0u : (get_nl(lidx - 1) + 1u);
-                    uint32_t le = get_nl(lidx);
-                    if (le > ls && buf[le - 1] == '\r') --le;
-                    ptr = buf + ls;
-                    llen = le - ls;
+        #pragma omp for schedule(static, 1)
+        for (int tid = 0; tid < nthreads; ++tid) {
+            if (!truncated && n_recs > 0) {
+                const auto& loc = scratch.thread_nl[tid];
+                RawRec* dst = out.data() + start_size;
+                auto emit_boundary = [&](size_t r) {
+                    auto set_line = [&](size_t lidx, const char*& ptr, uint32_t& llen) {
+                        const uint32_t ls = (lidx == 0) ? 0u : (get_nl(lidx - 1) + 1u);
+                        uint32_t le = get_nl(lidx);
+                        if (le > ls && buf[le - 1] == '\r') --le;
+                        ptr = buf + ls;
+                        llen = le - ls;
+                    };
+                    RawRec rec;
+                    set_line(4 * r + 0, rec.hdr, rec.hdr_len);
+                    set_line(4 * r + 1, rec.seq, rec.seq_len);
+                    set_line(4 * r + 2, rec.sep, rec.sep_len);
+                    set_line(4 * r + 3, rec.qual, rec.qual_len);
+                    dst[r] = rec;
                 };
-                RawRec rec;
-                set_line(4 * r + 0, rec.hdr, rec.hdr_len);
-                set_line(4 * r + 1, rec.seq, rec.seq_len);
-                set_line(4 * r + 2, rec.sep, rec.sep_len);
-                set_line(4 * r + 3, rec.qual, rec.qual_len);
-                dst[r] = rec;
-            };
 
-            const size_t base_off = off[tid];
-            const size_t r_beg = std::min(n_recs, base_off / 4);
-            const size_t r_end = std::min(n_recs, off[tid + 1] / 4);
-            size_t r = r_beg;
-            if (r < r_end && 4 * r <= base_off) {
-                emit_boundary(r);
-                ++r;
-            }
-            const uint32_t* tnl = loc.data();
-            for (; r < r_end; ++r) {
-                const size_t k = 4 * r - base_off;
-                const uint32_t ls0 = tnl[k - 1] + 1u;
-                const uint32_t e0 = tnl[k];
-                const uint32_t ls1 = e0 + 1u;
-                const uint32_t e1 = tnl[k + 1];
-                const uint32_t ls2 = e1 + 1u;
-                const uint32_t e2 = tnl[k + 2];
-                const uint32_t ls3 = e2 + 1u;
-                const uint32_t e3 = tnl[k + 3];
-                uint32_t l0 = e0 - ls0; if (l0 && buf[e0 - 1] == '\r') --l0;
-                uint32_t l1 = e1 - ls1; if (l1 && buf[e1 - 1] == '\r') --l1;
-                uint32_t l2 = e2 - ls2; if (l2 && buf[e2 - 1] == '\r') --l2;
-                uint32_t l3 = e3 - ls3; if (l3 && buf[e3 - 1] == '\r') --l3;
-                dst[r] = RawRec{buf + ls0, buf + ls1, buf + ls2, buf + ls3, l0, l1, l2, l3};
-            }
-            if (tid == nthreads - 1 && trailing_no_nl && 4 * n_recs == total_lines) {
-                emit_boundary(n_recs - 1);
+                const size_t base_off = off[tid];
+                const size_t r_beg = std::min(n_recs, base_off / 4);
+                const size_t r_end = std::min(n_recs, off[tid + 1] / 4);
+                size_t r = r_beg;
+                if (r < r_end && 4 * r <= base_off) {
+                    emit_boundary(r);
+                    ++r;
+                }
+                const uint32_t* tnl = loc.data();
+                for (; r < r_end; ++r) {
+                    const size_t k = 4 * r - base_off;
+                    const uint32_t ls0 = tnl[k - 1] + 1u;
+                    const uint32_t e0 = tnl[k];
+                    const uint32_t ls1 = e0 + 1u;
+                    const uint32_t e1 = tnl[k + 1];
+                    const uint32_t ls2 = e1 + 1u;
+                    const uint32_t e2 = tnl[k + 2];
+                    const uint32_t ls3 = e2 + 1u;
+                    const uint32_t e3 = tnl[k + 3];
+                    uint32_t l0 = e0 - ls0; if (l0 && buf[e0 - 1] == '\r') --l0;
+                    uint32_t l1 = e1 - ls1; if (l1 && buf[e1 - 1] == '\r') --l1;
+                    uint32_t l2 = e2 - ls2; if (l2 && buf[e2 - 1] == '\r') --l2;
+                    uint32_t l3 = e3 - ls3; if (l3 && buf[e3 - 1] == '\r') --l3;
+                    dst[r] = RawRec{buf + ls0, buf + ls1, buf + ls2, buf + ls3, l0, l1, l2, l3};
+                }
+                if (tid == nthreads - 1 && trailing_no_nl && 4 * n_recs == total_lines) {
+                    emit_boundary(n_recs - 1);
+                }
             }
         }
     }
@@ -634,7 +565,7 @@ public:
         for (int s = 0; s < 2; ++s) {
             slots_[s].buf.resize(TAIL_HEADROOM + STREAM_BUF_SIZE);
             slots_[s].bytes = 0;
-            slots_[s].err = nullptr;
+            slots_[s].err.clear();
             slot_state_[s] = SlotState::Empty;
         }
         async_stop_ = false;
@@ -651,13 +582,13 @@ public:
                 }
                 auto& sl = slots_[prod_idx];
                 sl.bytes = 0;
-                sl.err = nullptr;
+                sl.err.clear();
                 bool hit_eof = false;
                 try {
                     sl.bytes = read_gzip_chunk(sl.buf.data() + TAIL_HEADROOM, STREAM_BUF_SIZE);
                     hit_eof = (sl.bytes == 0);
-                } catch (...) {
-                    sl.err = std::current_exception();
+                } catch (const std::exception& e) {
+                    sl.err = e.what();
                     hit_eof = true;
                 }
                 {
@@ -688,7 +619,6 @@ public:
         out.clear();
         if (eof_) return 0;
 
-        uint64_t rec_no = record_no_.load(std::memory_order_relaxed);
         if (whole_ptr_) {
             while (out.size() < max_records && whole_pos_ < whole_size_) {
                 const size_t want = max_records - out.size();
@@ -697,14 +627,12 @@ public:
                 const size_t before = whole_pos_;
                 const size_t got = parse_records_parallel(
                     whole_ptr_, whole_pos_, win_end, out, want, win_end == whole_size_,
-                    path_, rec_no, threads_, nl_scratch_);
-                record_no_.store(rec_no, std::memory_order_relaxed);
+                    path_, record_no_, threads_, nl_scratch_);
                 if (got > 0) {
                     avg_rec_bytes_ = std::max<size_t>(32, (whole_pos_ - before) / got + 16);
                 } else if (win_end < whole_size_) {
                     // Single record spanned the window boundary; fall back to full remaining scan.
-                    parse_records_span(whole_ptr_, whole_pos_, whole_size_, out, want, true, path_, rec_no);
-                    record_no_.store(rec_no, std::memory_order_relaxed);
+                    parse_records_span(whole_ptr_, whole_pos_, whole_size_, out, want, true, path_, record_no_);
                     break;
                 } else {
                     break;
@@ -714,20 +642,15 @@ public:
             return out.size();
         }
 
-        // Streaming path: refill until we have records or hit EOF.
-        while (out.size() < max_records && !eof_) {
-            if (buf_pos_ < buf_end_) {
-                parse_records_parallel(active_ptr_, buf_pos_, buf_end_, out,
-                                       max_records - out.size(), stream_eof_, path_, rec_no,
-                                       threads_, nl_scratch_);
-                record_no_.store(rec_no, std::memory_order_relaxed);
-                if (out.size() >= max_records) break;
-                if (stream_eof_) {
-                    eof_ = true;
-                    break;
-                }
-                // Do not overwrite active buffer while out already holds pointers into it.
-                if (!out.empty()) break;
+        // Streaming path: refill until a record completes or the stream ends. Never refill while out
+        // holds pointers into the active buffer.
+        while (true) {
+            parse_records_parallel(active_ptr_, buf_pos_, buf_end_, out, max_records, stream_eof_,
+                                   path_, record_no_, threads_, nl_scratch_);
+            if (!out.empty()) break;
+            if (stream_eof_) {
+                eof_ = true;
+                break;
             }
             refill_stream();
         }
@@ -749,25 +672,18 @@ public:
             next_records(out, max_records);
             return !out.empty();
         }
-        if (buf_pos_ == buf_end_ && !stream_eof_) refill_stream();
-        if (buf_pos_ == buf_end_ && stream_eof_) {
-            eof_ = true;
-            return false;
-        }
-        // Snapshot the readable portion of active_ptr_ into owned_buf, leaving any trailing partial
-        // record in active_ptr_ for the next chunk.
-        uint64_t rec_no = record_no_.load(std::memory_order_relaxed);
-        size_t scan_pos = buf_pos_;
+        // Copy the complete records out of active_ptr_, leaving any trailing partial record for the
+        // next chunk. Only a parse at end of stream can return an unterminated last record or
+        // report a truncated one, so refill until a record completes or the stream ends.
+        size_t scan_pos = 0;
         FastVec<RawRec> tmp;
-        parse_records_parallel(active_ptr_, scan_pos, buf_end_, tmp, max_records,
-                               stream_eof_, path_, rec_no, threads_, nl_scratch_);
-        if (tmp.empty() && !stream_eof_) {
-            refill_stream();
+        while (true) {
             scan_pos = buf_pos_;
             parse_records_parallel(active_ptr_, scan_pos, buf_end_, tmp, max_records,
-                                   stream_eof_, path_, rec_no, threads_, nl_scratch_);
+                                   stream_eof_, path_, record_no_, threads_, nl_scratch_);
+            if (!tmp.empty() || stream_eof_) break;
+            refill_stream();
         }
-        record_no_.store(rec_no, std::memory_order_relaxed);
         if (tmp.empty()) {
             eof_ = true;
             return false;
@@ -797,24 +713,20 @@ private:
     struct AsyncSlot {
         FastVec<char> buf;
         size_t bytes = 0;
-        std::exception_ptr err;
+        std::string err;
     };
 
-    size_t read_file_bytes(void* dst, size_t cap) {
-        const size_t n = std::fread(dst, 1, cap, file_.get());
-        if (std::ferror(file_.get()))
-            throw std::runtime_error(path_ + " (FASTQ record " +
-                                     std::to_string(record_no_.load(std::memory_order_relaxed) + 1) +
-                                     "): input read error");
-        return n;
+    [[noreturn]] void fail(const std::string& what) const {
+        throw std::runtime_error(path_ + " (FASTQ record " + std::to_string(record_no_ + 1) + "): " + what);
     }
 
+    // Runs on the async thread, so errors leave out the record number. refill_stream() adds it.
     size_t read_gzip_chunk(char* dst, size_t cap) {
         auto& z = gzip_->stream;
         if (blocks_) {
             if (auto got = blocks_->read(dst, cap)) return *got;
             if (fseeko(file_.get(), static_cast<off_t>(blocks_->offset()), SEEK_SET) != 0)
-                throw std::runtime_error(path_ + ": cannot resume gzip stream");
+                throw std::runtime_error("cannot resume gzip stream");
             z.avail_in = 0;
             blocks_.reset();
         }
@@ -823,96 +735,62 @@ private:
         while (z.avail_out) {
             if (!z.avail_in) {
                 z.next_in = gzip_->compressed.data();
-                z.avail_in = static_cast<uInt>(read_file_bytes(z.next_in, gzip_->compressed.size()));
+                z.avail_in = static_cast<uInt>(std::fread(z.next_in, 1, gzip_->compressed.size(), file_.get()));
+                if (std::ferror(file_.get())) throw std::runtime_error("input read error");
                 if (!z.avail_in) {
-                    if (!gzip_->member_done)
-                        throw std::runtime_error(path_ + " (FASTQ record " +
-                                                 std::to_string(record_no_.load(std::memory_order_relaxed) + 1) +
-                                                 "): truncated gzip member");
+                    if (!gzip_->member_done) throw std::runtime_error("truncated gzip member");
                     break;
                 }
             }
             if (gzip_->member_done && inflateReset(&z) != Z_OK)
-                throw std::runtime_error(path_ + ": cannot reset gzip decoder");
+                throw std::runtime_error("cannot reset gzip decoder");
             const int status = inflate(&z, Z_NO_FLUSH);
             if (status != Z_OK && status != Z_STREAM_END)
-                throw std::runtime_error(path_ + " (FASTQ record " +
-                                         std::to_string(record_no_.load(std::memory_order_relaxed) + 1) + "): " +
-                                         (z.msg ? z.msg : "invalid gzip member"));
+                throw std::runtime_error(z.msg ? z.msg : "invalid gzip member");
             gzip_->member_done = (status == Z_STREAM_END);
         }
         return cap - z.avail_out;
     }
 
+    // Called only when the buffer holds no complete record, so the tail is one partial record.
     void refill_stream() {
         const size_t tail = buf_end_ - buf_pos_;
-        if (tail >= STREAM_BUF_SIZE)
-            throw std::runtime_error(path_ + " (FASTQ record " +
-                                     std::to_string(record_no_.load(std::memory_order_relaxed) + 1) +
-                                     "): record exceeds FASTQ input buffer");
+        if (tail > TAIL_HEADROOM) fail("record exceeds 64 KiB (reads are limited to 512 bases)");
         if (async_active_) {
             const int next_idx = cons_idx_;
             {
                 std::unique_lock lk(async_mtx_);
-                async_cv_.wait(lk, [&] { return async_stop_ || slot_state_[next_idx] == SlotState::Ready; });
-                if (async_stop_) {
-                    stream_eof_ = true;
-                    if (!tail) eof_ = true;
-                    return;
-                }
+                async_cv_.wait(lk, [&] { return slot_state_[next_idx] == SlotState::Ready; });
             }
             auto& sl = slots_[next_idx];
-            if (sl.err) std::rethrow_exception(sl.err);
+            if (!sl.err.empty()) fail(sl.err);
             if (sl.bytes == 0) {
                 stream_eof_ = true;
-                if (!tail) eof_ = true;
                 return;
             }
-            if (tail <= TAIL_HEADROOM) {
-                if (tail) std::memcpy(sl.buf.data() + TAIL_HEADROOM - tail, active_ptr_ + buf_pos_, tail);
-                const int prev_idx = active_slot_;
-                active_slot_ = next_idx;
-                active_ptr_ = sl.buf.data();
-                buf_pos_ = TAIL_HEADROOM - tail;
-                buf_end_ = TAIL_HEADROOM + sl.bytes;
-                cons_idx_ ^= 1;
-                if (prev_idx >= 0) {
-                    {
-                        std::lock_guard lk(async_mtx_);
-                        slot_state_[prev_idx] = SlotState::Empty;
-                    }
-                    async_cv_.notify_all();
-                }
-            } else {
-                if (tail + sl.bytes > stream_buf_.size()) stream_buf_.resize(tail + sl.bytes);
-                std::memmove(stream_buf_.data(), active_ptr_ + buf_pos_, tail);
-                std::memcpy(stream_buf_.data() + tail, sl.buf.data() + TAIL_HEADROOM, sl.bytes);
-                const int prev_idx = active_slot_;
-                active_slot_ = -1;
-                active_ptr_ = stream_buf_.data();
-                buf_pos_ = 0;
-                buf_end_ = tail + sl.bytes;
-                cons_idx_ ^= 1;
+            if (tail) std::memcpy(sl.buf.data() + TAIL_HEADROOM - tail, active_ptr_ + buf_pos_, tail);
+            const int prev_idx = std::exchange(active_slot_, next_idx);
+            active_ptr_ = sl.buf.data();
+            buf_pos_ = TAIL_HEADROOM - tail;
+            buf_end_ = TAIL_HEADROOM + sl.bytes;
+            cons_idx_ ^= 1;
+            if (prev_idx >= 0) {
                 {
                     std::lock_guard lk(async_mtx_);
-                    if (prev_idx >= 0) slot_state_[prev_idx] = SlotState::Empty;
-                    slot_state_[next_idx] = SlotState::Empty;
+                    slot_state_[prev_idx] = SlotState::Empty;
                 }
                 async_cv_.notify_all();
             }
             return;
         }
-        if (tail) std::memmove(stream_buf_.data(), stream_buf_.data() + buf_pos_, tail);
-        active_ptr_ = stream_buf_.data();
+        if (tail) std::memmove(stream_buf_.data(), active_ptr_ + buf_pos_, tail);
         buf_pos_ = 0;
         buf_end_ = tail;
-        const size_t got = read_gzip_chunk(stream_buf_.data() + tail, STREAM_BUF_SIZE - tail);
-        if (got > 0) {
-            buf_end_ += got;
-        } else {
-            stream_eof_ = true;
-            if (!tail) eof_ = true;
-        }
+        size_t got = 0;
+        try { got = read_gzip_chunk(stream_buf_.data() + tail, STREAM_BUF_SIZE - tail); }
+        catch (const std::exception& e) { fail(e.what()); }
+        buf_end_ += got;
+        stream_eof_ = got == 0;
     }
 
     std::string path_;
@@ -933,7 +811,7 @@ private:
     size_t buf_end_ = 0;
     bool stream_eof_ = false;
     bool eof_ = false;
-    std::atomic<uint64_t> record_no_{0};
+    uint64_t record_no_ = 0;
     size_t avg_rec_bytes_ = 256;
     ParallelLineScratch nl_scratch_;
 
@@ -2273,17 +2151,18 @@ std::string detect_adapter_fastp(const std::vector<std::string_view>& seqs, int 
 
         #pragma omp parallel num_threads(kthreads)
         {
-            const int tid = omp_get_thread_num();
-            auto& loc = th_counts[tid];
-            if (loc.size() != KSIZE) loc.resize(KSIZE);
-            std::memset(loc.data(), 0, static_cast<size_t>(KSIZE) * sizeof(uint16_t));
-            c_ptrs[tid] = loc.data();
+            #pragma omp for schedule(static, 1)
+            for (int tid = 0; tid < kthreads; ++tid) {
+                auto& loc = th_counts[tid];
+                if (loc.size() != KSIZE) loc.resize(KSIZE);
+                std::memset(loc.data(), 0, static_cast<size_t>(KSIZE) * sizeof(uint16_t));
+                c_ptrs[tid] = loc.data();
 
-            const size_t sb = (seqs.size() * static_cast<size_t>(tid)) / static_cast<size_t>(kthreads);
-            const size_t se = (seqs.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(kthreads);
-            count_range(sb, se, loc.data(), th_overflow[tid]);
+                const size_t sb = (seqs.size() * static_cast<size_t>(tid)) / static_cast<size_t>(kthreads);
+                const size_t se = (seqs.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(kthreads);
+                count_range(sb, se, loc.data(), th_overflow[tid]);
+            }
 
-            #pragma omp barrier
             #pragma omp single
             {
                 for (const auto& o : th_overflow) {
@@ -2292,28 +2171,31 @@ std::string detect_adapter_fastp(const std::vector<std::string_view>& seqs, int 
             }
 
             // Parallel merge & top-10 reduction directly over valid 10-mer bitset words.
-            const int wb = (NWORDS * tid) / kthreads;
-            const int we = (NWORDS * (tid + 1)) / kthreads;
-            auto& ltop = th_top[tid];
-            uint64_t ltot = 0;
-            const bool has_ovf = !overflow_map.empty();
-            for (int w = wb; w < we; ++w) {
-                uint64_t mask = valid_tbl.bits[w];
-                while (mask) {
-                    const int k = (w << 6) + __builtin_ctzll(mask);
-                    mask &= mask - 1ULL;
-                    uint32_t val = 0;
-                    for (int t = 0; t < kthreads; ++t) val += c_ptrs[t][k];
-                    if (has_ovf && val >= 65535u) {
-                        auto it = overflow_map.find(static_cast<uint32_t>(k));
-                        if (it != overflow_map.end()) val += it->second;
+            #pragma omp for schedule(static, 1)
+            for (int tid = 0; tid < kthreads; ++tid) {
+                const int wb = (NWORDS * tid) / kthreads;
+                const int we = (NWORDS * (tid + 1)) / kthreads;
+                auto& ltop = th_top[tid];
+                uint64_t ltot = 0;
+                const bool has_ovf = !overflow_map.empty();
+                for (int w = wb; w < we; ++w) {
+                    uint64_t mask = valid_tbl.bits[w];
+                    while (mask) {
+                        const int k = (w << 6) + __builtin_ctzll(mask);
+                        mask &= mask - 1ULL;
+                        uint32_t val = 0;
+                        for (int t = 0; t < kthreads; ++t) val += c_ptrs[t][k];
+                        if (has_ovf && val >= 65535u) {
+                            auto it = overflow_map.find(static_cast<uint32_t>(k));
+                            if (it != overflow_map.end()) val += it->second;
+                        }
+                        if (!val) continue;
+                        ltot += val;
+                        insert_top(ltop, val, k);
                     }
-                    if (!val) continue;
-                    ltot += val;
-                    insert_top(ltop, val, k);
                 }
+                th_total[tid] = ltot;
             }
-            th_total[tid] = ltot;
         }
 
         for (int t = 0; t < kthreads; ++t) {
@@ -2603,7 +2485,6 @@ inline bool validate_stat_encode_hash_raw(const RawRec& r, const uint8_t* base_l
             const auto v_N = _mm256_set1_epi8('N');
             const auto v_dot = _mm256_set1_epi8('.');
             const auto v_n = _mm256_set1_epi8('n');
-            const auto v1 = _mm256_set1_epi8(1);
             auto bad = _mm256_setzero_si256();
 
             for (; i + 32 <= len; i += 32) {
@@ -2618,8 +2499,8 @@ inline bool validate_stat_encode_hash_raw(const RawRec& r, const uint8_t* base_l
                 bad = _mm256_or_si256(bad, _mm256_or_si256(b, _mm256_cmpgt_epi8(v96, sv)));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(enc_seq + i), b);
 
-                // For b in {0..4}, bit 1 of (b + 1) is 1 iff b in {1, 2} (C/G); shift into bit 7 for movemask.
-                const auto gc_bits = _mm256_slli_epi16(_mm256_add_epi8(b, v1), 6);
+                // fastp counts (base & 7) of C or G, so both low bits set. Move the result to bit 7.
+                const auto gc_bits = _mm256_slli_epi16(_mm256_and_si256(sv_orig, _mm256_slli_epi16(sv_orig, 1)), 6);
                 gc += static_cast<uint32_t>(__builtin_popcount(static_cast<uint32_t>(_mm256_movemask_epi8(gc_bits))));
 
                 const auto dup_idx = _mm256_or_si256(b, _mm256_srli_epi16(_mm256_and_si256(sv_orig, v32), 3));
@@ -2644,7 +2525,7 @@ inline bool validate_stat_encode_hash_raw(const RawRec& r, const uint8_t* base_l
                 bad_mask |= static_cast<uint32_t>(_mm_movemask_epi8(bad16));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(enc_seq + i), b);
 
-                const auto gc_bits = _mm_slli_epi16(_mm_add_epi8(b, _mm_set1_epi8(1)), 6);
+                const auto gc_bits = _mm_slli_epi16(_mm_and_si128(sv_orig, _mm_slli_epi16(sv_orig, 1)), 6);
                 gc += static_cast<uint32_t>(__builtin_popcount(static_cast<uint32_t>(_mm_movemask_epi8(gc_bits))));
 
                 const auto dup_idx = _mm_or_si128(b, _mm_srli_epi16(_mm_and_si128(sv_orig, _mm_set1_epi8(32)), 3));
@@ -2734,7 +2615,7 @@ inline bool validate_stat_encode_hash_raw(const RawRec& r, const uint8_t* base_l
         enc_seq[i] = b;
         enc_pen[i] = pen_lut[qv];
         if (qv >= 48) quality_sum = static_cast<uint16_t>(quality_sum + (qv - 33));
-        gc += (b == 1 || b == 2);
+        gc += (ch & 3u) == 3u;
         low_qual += (qv < QUALIFIED_PHRED_ASCII);
         n_bases += (s[i] == 'N');
         q20 += (qv >= '5');
@@ -2825,8 +2706,6 @@ inline void encode_and_stat_passing(ReadBatch& batch, std::string_view name,
         size_t i = 0;
 #ifdef __AVX2__
         if (len >= 32) {
-            const auto v1 = _mm256_set1_epi8(1);
-            const auto v2 = _mm256_set1_epi8(2);
             const auto v33 = _mm256_set1_epi8(33);
             const auto v47 = _mm256_set1_epi8(47);
             const auto v_q20 = _mm256_set1_epi8('5' - 1);
@@ -2834,9 +2713,9 @@ inline void encode_and_stat_passing(ReadBatch& batch, std::string_view name,
             const auto vzero = _mm256_setzero_si256();
             auto sum = _mm256_setzero_si256();
             for (; i + 32 <= len; i += 32) {
-                const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(enc_seq + i));
-                const auto is_gc = _mm256_or_si256(_mm256_cmpeq_epi8(b, v1), _mm256_cmpeq_epi8(b, v2));
-                gc += static_cast<uint32_t>(__builtin_popcount(static_cast<uint32_t>(_mm256_movemask_epi8(is_gc))));
+                const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(seq + i));
+                const auto gc_bits = _mm256_slli_epi16(_mm256_and_si256(b, _mm256_slli_epi16(b, 1)), 6);
+                gc += static_cast<uint32_t>(__builtin_popcount(static_cast<uint32_t>(_mm256_movemask_epi8(gc_bits))));
 
                 const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qual + i));
                 q20 += static_cast<uint32_t>(__builtin_popcount(static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(q, v_q20)))));
@@ -2849,10 +2728,9 @@ inline void encode_and_stat_passing(ReadBatch& batch, std::string_view name,
         }
 #endif
         for (; i < len; ++i) {
-            const uint8_t b = enc_seq[i];
             const uint8_t qv = static_cast<uint8_t>(qual[i]);
             if (qv >= 48) quality_sum = static_cast<uint16_t>(quality_sum + (qv - 33));
-            gc += (b == 1 || b == 2);
+            gc += (static_cast<uint8_t>(seq[i]) & 3u) == 3u;
             q20 += (qv >= '5');
             q30 += (qv >= '?');
         }
@@ -2932,6 +2810,10 @@ std::string join_csv(const std::vector<std::string>& items) {
     return out;
 }
 
+double ratio(uint64_t num, uint64_t den) {
+    return den ? static_cast<double>(num) / static_cast<double>(den) : 0.0;
+}
+
 struct PerFileReport {
     size_t index = 0;
     std::string first_path, second_path;
@@ -2942,16 +2824,13 @@ struct PerFileReport {
     uint64_t dup_total_reads = 0;
     uint64_t dup_duplicate_reads = 0;
 
-    double dup_rate() const {
-        return dup_total_reads ? static_cast<double>(dup_duplicate_reads) / static_cast<double>(dup_total_reads) : 0.0;
-    }
+    double dup_rate() const { return ratio(dup_duplicate_reads, dup_total_reads); }
 };
 
-std::string build_file_command(const FastpOptions& opt, bool paired, bool adapter_enabled,
-                               const std::string& first_path, const std::string& second_path,
-                               bool poly_g_enabled) {
-    std::string cmd = "nvichip --trim -i " + first_path;
-    if (paired) cmd += " -I " + second_path;
+std::string build_command(const FastpOptions& opt, bool paired, bool adapter_enabled,
+                          const std::string& first, const std::string& second, const std::string& poly_g) {
+    std::string cmd = "nvichip --trim -i " + first;
+    if (paired) cmd += " -I " + second;
     cmd += " --length_required " + std::to_string(opt.min_length.value());
     if (!opt.prefix.empty()) {
         cmd += " --trim-prefix " + opt.prefix + " --trim_front1 " + std::to_string(opt.prefix.size());
@@ -2964,8 +2843,21 @@ std::string build_file_command(const FastpOptions& opt, bool paired, bool adapte
         cmd += " --adapter_sequence " + opt.adapter;
         if (!opt.adapter2.empty()) cmd += " --adapter_sequence_r2 " + opt.adapter2;
     } else if (paired) cmd += " --detect_adapter_for_pe";
-    cmd += poly_g_enabled ? " --trim_poly_g" : " --disable_trim_poly_g";
-    return cmd;
+    return cmd + poly_g;
+}
+
+const char* poly_g_flag(bool enabled) { return enabled ? " --trim_poly_g" : " --disable_trim_poly_g"; }
+
+// Both mates together. The second is all zero for single-end reads.
+ReadStatsAcc both_mates(ReadStatsAcc first, const ReadStatsAcc& second) {
+    first.merge(second);
+    return first;
+}
+
+std::string sequencing_label(const TrimStatsAcc& st, bool paired) {
+    const auto first = std::to_string(st.pre1.max_cycles) + " cycles";
+    return paired ? "paired end (" + first + " + " + std::to_string(st.pre2.max_cycles) + " cycles)"
+                  : "single end (" + first + ")";
 }
 
 int compute_insert_peak(const TrimStatsAcc& st) {
@@ -2984,68 +2876,39 @@ void write_trim_section_json(FILE* jf, const char* ind, bool paired, bool adapte
                              bool write_adapter_cutting, bool include_fastp_version,
                              const std::string& adapter1, const std::string& adapter2,
                              const TrimStatsAcc& st, double dup_rate) {
-    const uint64_t pre_reads = st.pre1.reads + (paired ? st.pre2.reads : 0);
-    const uint64_t pre_bases = st.pre1.bases + (paired ? st.pre2.bases : 0);
-    const uint64_t pre_q20 = st.pre1.q20 + (paired ? st.pre2.q20 : 0);
-    const uint64_t pre_q30 = st.pre1.q30 + (paired ? st.pre2.q30 : 0);
-    const uint64_t pre_gc = st.pre1.gc + (paired ? st.pre2.gc : 0);
-
-    const uint64_t post_reads = st.post1.reads + (paired ? st.post2.reads : 0);
-    const uint64_t post_bases = st.post1.bases + (paired ? st.post2.bases : 0);
-    const uint64_t post_q20 = st.post1.q20 + (paired ? st.post2.q20 : 0);
-    const uint64_t post_q30 = st.post1.q30 + (paired ? st.post2.q30 : 0);
-    const uint64_t post_gc = st.post1.gc + (paired ? st.post2.gc : 0);
-
-    auto rate = [](uint64_t num, uint64_t den) {
-        return den ? static_cast<double>(num) / static_cast<double>(den) : 0.0;
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    auto write_stage = [&](const char* name, const ReadStatsAcc& r1, const ReadStatsAcc& r2, const char* end) {
+        const auto all = both_mates(r1, r2);
+        auto mean_len = [](const ReadStatsAcc& r) { return r.reads ? r.bases / r.reads : 0; };
+        std::fprintf(jf, "%s  \"%s\": {\n", ind, name);
+        std::fprintf(jf, "%s    \"total_reads\": %llu,\n", ind, u(all.reads));
+        std::fprintf(jf, "%s    \"total_bases\": %llu,\n", ind, u(all.bases));
+        std::fprintf(jf, "%s    \"q20_bases\": %llu,\n", ind, u(all.q20));
+        std::fprintf(jf, "%s    \"q30_bases\": %llu,\n", ind, u(all.q30));
+        std::fprintf(jf, "%s    \"q20_rate\": %.6g,\n", ind, ratio(all.q20, all.bases));
+        std::fprintf(jf, "%s    \"q30_rate\": %.6g,\n", ind, ratio(all.q30, all.bases));
+        std::fprintf(jf, "%s    \"read1_mean_length\": %llu,\n", ind, u(mean_len(r1)));
+        if (paired) std::fprintf(jf, "%s    \"read2_mean_length\": %llu,\n", ind, u(mean_len(r2)));
+        std::fprintf(jf, "%s    \"gc_content\": %.6g\n", ind, ratio(all.gc, all.bases));
+        std::fprintf(jf, "%s  }%s\n", ind, end);
     };
-    auto mean_len = [](const ReadStatsAcc& r) -> uint64_t {
-        return r.reads ? (r.bases / r.reads) : 0ULL;
-    };
-
-    const std::string seq_info = paired
-        ? ("paired end (" + std::to_string(st.pre1.max_cycles) + " cycles + " +
-           std::to_string(st.pre2.max_cycles) + " cycles)")
-        : ("single end (" + std::to_string(st.pre1.max_cycles) + " cycles)");
 
     std::fprintf(jf, "%s\"summary\": {\n", ind);
     if (include_fastp_version)
         std::fprintf(jf, "%s  \"fastp_version\": \"nvichip-%s\",\n", ind, version);
-    std::fprintf(jf, "%s  \"sequencing\": \"%s\",\n", ind, seq_info.c_str());
-    std::fprintf(jf, "%s  \"before_filtering\": {\n", ind);
-    std::fprintf(jf, "%s    \"total_reads\": %llu,\n", ind, static_cast<unsigned long long>(pre_reads));
-    std::fprintf(jf, "%s    \"total_bases\": %llu,\n", ind, static_cast<unsigned long long>(pre_bases));
-    std::fprintf(jf, "%s    \"q20_bases\": %llu,\n", ind, static_cast<unsigned long long>(pre_q20));
-    std::fprintf(jf, "%s    \"q30_bases\": %llu,\n", ind, static_cast<unsigned long long>(pre_q30));
-    std::fprintf(jf, "%s    \"q20_rate\": %.6g,\n", ind, rate(pre_q20, pre_bases));
-    std::fprintf(jf, "%s    \"q30_rate\": %.6g,\n", ind, rate(pre_q30, pre_bases));
-    std::fprintf(jf, "%s    \"read1_mean_length\": %llu,\n", ind, static_cast<unsigned long long>(mean_len(st.pre1)));
-    if (paired)
-        std::fprintf(jf, "%s    \"read2_mean_length\": %llu,\n", ind, static_cast<unsigned long long>(mean_len(st.pre2)));
-    std::fprintf(jf, "%s    \"gc_content\": %.6g\n", ind, rate(pre_gc, pre_bases));
-    std::fprintf(jf, "%s  },\n", ind);
-    std::fprintf(jf, "%s  \"after_filtering\": {\n", ind);
-    std::fprintf(jf, "%s    \"total_reads\": %llu,\n", ind, static_cast<unsigned long long>(post_reads));
-    std::fprintf(jf, "%s    \"total_bases\": %llu,\n", ind, static_cast<unsigned long long>(post_bases));
-    std::fprintf(jf, "%s    \"q20_bases\": %llu,\n", ind, static_cast<unsigned long long>(post_q20));
-    std::fprintf(jf, "%s    \"q30_bases\": %llu,\n", ind, static_cast<unsigned long long>(post_q30));
-    std::fprintf(jf, "%s    \"q20_rate\": %.6g,\n", ind, rate(post_q20, post_bases));
-    std::fprintf(jf, "%s    \"q30_rate\": %.6g,\n", ind, rate(post_q30, post_bases));
-    std::fprintf(jf, "%s    \"read1_mean_length\": %llu,\n", ind, static_cast<unsigned long long>(mean_len(st.post1)));
-    if (paired)
-        std::fprintf(jf, "%s    \"read2_mean_length\": %llu,\n", ind, static_cast<unsigned long long>(mean_len(st.post2)));
-    std::fprintf(jf, "%s    \"gc_content\": %.6g\n", ind, rate(post_gc, post_bases));
-    std::fprintf(jf, "%s  }\n", ind);
+    std::fprintf(jf, "%s  \"sequencing\": \"%s\",\n", ind, sequencing_label(st, paired).c_str());
+    write_stage("before_filtering", st.pre1, st.pre2, ",");
+    write_stage("after_filtering", st.post1, st.post2, "");
     std::fprintf(jf, "%s},\n", ind);
 
     std::fprintf(jf, "%s\"filtering_result\": {\n", ind);
-    std::fprintf(jf, "%s  \"passed_filter_reads\": %llu,\n", ind, static_cast<unsigned long long>(st.filter_counts[PASS_FILTER]));
-    std::fprintf(jf, "%s  \"low_quality_reads\": %llu,\n", ind, static_cast<unsigned long long>(st.filter_counts[FAIL_QUALITY]));
-    std::fprintf(jf, "%s  \"too_many_N_reads\": %llu,\n", ind, static_cast<unsigned long long>(st.filter_counts[FAIL_N_BASE]));
+    std::fprintf(jf, "%s  \"passed_filter_reads\": %llu,\n", ind, u(st.filter_counts[PASS_FILTER]));
+    std::fprintf(jf, "%s  \"low_quality_reads\": %llu,\n", ind, u(st.filter_counts[FAIL_QUALITY]));
+    std::fprintf(jf, "%s  \"too_many_N_reads\": %llu,\n", ind, u(st.filter_counts[FAIL_N_BASE]));
     if (adapter_enabled)
-        std::fprintf(jf, "%s  \"adapter_dimer_reads\": %llu,\n", ind, static_cast<unsigned long long>(st.filter_counts[FAIL_ADAPTER_DIMER]));
-    std::fprintf(jf, "%s  \"too_short_reads\": %llu,\n", ind, static_cast<unsigned long long>(st.filter_counts[FAIL_LENGTH]));
-    std::fprintf(jf, "%s  \"too_long_reads\": %llu\n", ind, static_cast<unsigned long long>(st.filter_counts[FAIL_TOO_LONG]));
+        std::fprintf(jf, "%s  \"adapter_dimer_reads\": %llu,\n", ind, u(st.filter_counts[FAIL_ADAPTER_DIMER]));
+    std::fprintf(jf, "%s  \"too_short_reads\": %llu,\n", ind, u(st.filter_counts[FAIL_LENGTH]));
+    std::fprintf(jf, "%s  \"too_long_reads\": %llu\n", ind, u(st.filter_counts[FAIL_TOO_LONG]));
     std::fprintf(jf, "%s},\n", ind);
 
     std::fprintf(jf, "%s\"duplication\": {\n", ind);
@@ -3056,10 +2919,10 @@ void write_trim_section_json(FILE* jf, const char* ind, bool paired, bool adapte
         const int peak_isize = compute_insert_peak(st);
         std::fprintf(jf, "%s\"insert_size\": {\n", ind);
         std::fprintf(jf, "%s  \"peak\": %d,\n", ind, peak_isize);
-        std::fprintf(jf, "%s  \"unknown\": %llu,\n", ind, static_cast<unsigned long long>(st.insert_hist[INSERT_SIZE_MAX]));
+        std::fprintf(jf, "%s  \"unknown\": %llu,\n", ind, u(st.insert_hist[INSERT_SIZE_MAX]));
         std::fprintf(jf, "%s  \"histogram\": [", ind);
         for (int d = 0; d < INSERT_SIZE_MAX; ++d) {
-            std::fprintf(jf, "%s%llu", d ? "," : "", static_cast<unsigned long long>(st.insert_hist[d]));
+            std::fprintf(jf, "%s%llu", d ? "," : "", u(st.insert_hist[d]));
         }
         std::fprintf(jf, "]\n");
         std::fprintf(jf, "%s},\n", ind);
@@ -3067,8 +2930,8 @@ void write_trim_section_json(FILE* jf, const char* ind, bool paired, bool adapte
 
     if (write_adapter_cutting) {
         std::fprintf(jf, "%s\"adapter_cutting\": {\n", ind);
-        std::fprintf(jf, "%s  \"adapter_trimmed_reads\": %llu,\n", ind, static_cast<unsigned long long>(st.adapter_trimmed_reads));
-        std::fprintf(jf, "%s  \"adapter_trimmed_bases\": %llu,\n", ind, static_cast<unsigned long long>(st.adapter_trimmed_bases));
+        std::fprintf(jf, "%s  \"adapter_trimmed_reads\": %llu,\n", ind, u(st.adapter_trimmed_reads));
+        std::fprintf(jf, "%s  \"adapter_trimmed_bases\": %llu,\n", ind, u(st.adapter_trimmed_bases));
         std::fprintf(jf, "%s  \"read1_adapter_sequence\": \"%s\",\n", ind, adapter1.empty() ? "unspecified" : adapter1.c_str());
         if (paired)
             std::fprintf(jf, "%s  \"read2_adapter_sequence\": \"%s\",\n", ind, adapter2.empty() ? "unspecified" : adapter2.c_str());
@@ -3083,7 +2946,7 @@ void write_trim_section_json(FILE* jf, const char* ind, bool paired, bool adapte
         std::fprintf(jf, "%s},\n", ind);
     }
 
-    std::fprintf(jf, "%s\"singletons_discarded\": %llu,\n", ind, static_cast<unsigned long long>(st.singletons_discarded));
+    std::fprintf(jf, "%s\"singletons_discarded\": %llu,\n", ind, u(st.singletons_discarded));
 }
 
 void write_trim_reports(const FastpOptions& opt, bool paired, bool adapter_enabled,
@@ -3118,56 +2981,19 @@ void write_trim_reports(const FastpOptions& opt, bool paired, bool adapter_enabl
     }
     if (!all_a1_same) top_a1 = "multiple";
     if (!all_a2_same) top_a2 = "multiple";
-    const double total_dup_rate = total_dup_reads
-        ? static_cast<double>(total_dup_dups) / static_cast<double>(total_dup_reads) : 0.0;
+    const double total_dup_rate = ratio(total_dup_dups, total_dup_reads);
 
-    std::string top_cmd;
-    if (files.size() == 1) {
-        top_cmd = build_file_command(opt, paired, adapter_enabled, files[0].first_path,
-                                     files[0].second_path, files[0].poly_g_enabled);
-    } else {
-        top_cmd = "nvichip --trim -i " + join_csv(first_paths);
-        if (paired) top_cmd += " -I " + join_csv(second_paths);
-        top_cmd += " --length_required " + std::to_string(opt.min_length.value());
-        if (!opt.prefix.empty()) {
-            top_cmd += " --trim-prefix " + opt.prefix + " --trim_front1 " + std::to_string(opt.prefix.size());
-        } else if (opt.front1) {
-            top_cmd += " --trim_front1 " + std::to_string(*opt.front1) +
-                       " --trim_front2 " + std::to_string(opt.front2.value());
-        }
-        if (!adapter_enabled) top_cmd += " --disable_adapter_trimming";
-        else if (opt.adapter != "auto") {
-            top_cmd += " --adapter_sequence " + opt.adapter;
-            if (!opt.adapter2.empty()) top_cmd += " --adapter_sequence_r2 " + opt.adapter2;
-        } else if (paired) top_cmd += " --detect_adapter_for_pe";
-        if (all_pg_same) {
-            top_cmd += first_pg ? " --trim_poly_g" : " --disable_trim_poly_g";
-        } else {
-            std::vector<std::string> resolved;
-            resolved.reserve(files.size());
-            for (const auto& fr : files) resolved.push_back(fr.poly_g_enabled ? "on" : "off");
-            top_cmd += " --trim-poly-g " + join_csv(resolved);
-        }
+    std::string top_poly_g = poly_g_flag(first_pg);
+    if (!all_pg_same) {
+        std::vector<std::string> resolved;
+        for (const auto& fr : files) resolved.push_back(fr.poly_g_enabled ? "on" : "off");
+        top_poly_g = " --trim-poly-g " + join_csv(resolved);
     }
-
-    auto rate = [](uint64_t num, uint64_t den) {
-        return den ? static_cast<double>(num) / static_cast<double>(den) : 0.0;
-    };
-
-    const uint64_t pre_reads = total_st.pre1.reads + (paired ? total_st.pre2.reads : 0);
-    const uint64_t pre_bases = total_st.pre1.bases + (paired ? total_st.pre2.bases : 0);
-    const uint64_t pre_q20 = total_st.pre1.q20 + (paired ? total_st.pre2.q20 : 0);
-    const uint64_t pre_q30 = total_st.pre1.q30 + (paired ? total_st.pre2.q30 : 0);
-    const uint64_t pre_gc = total_st.pre1.gc + (paired ? total_st.pre2.gc : 0);
-    const uint64_t post_reads = total_st.post1.reads + (paired ? total_st.post2.reads : 0);
-    const uint64_t post_bases = total_st.post1.bases + (paired ? total_st.post2.bases : 0);
-    const uint64_t post_q20 = total_st.post1.q20 + (paired ? total_st.post2.q20 : 0);
-    const uint64_t post_q30 = total_st.post1.q30 + (paired ? total_st.post2.q30 : 0);
-    const uint64_t post_gc = total_st.post1.gc + (paired ? total_st.post2.gc : 0);
-    const std::string seq_info = paired
-        ? ("paired end (" + std::to_string(total_st.pre1.max_cycles) + " cycles + " +
-           std::to_string(total_st.pre2.max_cycles) + " cycles)")
-        : ("single end (" + std::to_string(total_st.pre1.max_cycles) + " cycles)");
+    const std::string top_cmd = build_command(opt, paired, adapter_enabled, join_csv(first_paths),
+                                              join_csv(second_paths), top_poly_g);
+    const auto pre = both_mates(total_st.pre1, total_st.pre2);
+    const auto post = both_mates(total_st.post1, total_st.post2);
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
 
     std::filesystem::create_directories(opt.report.parent_path());
 
@@ -3181,7 +3007,7 @@ void write_trim_reports(const FastpOptions& opt, bool paired, bool adapter_enabl
             "<table>"
             "<tr><td>Sequencing</td><td>%s</td></tr>"
             "<tr><td>Input runs</td><td>%zu</td></tr>",
-            seq_info.c_str(), files.size());
+            sequencing_label(total_st, paired).c_str(), files.size());
         if (!opt.prefix.empty()) {
             std::fprintf(hf, "<tr><td>Trim prefix</td><td>%s</td></tr>", html_escape(opt.prefix).c_str());
         }
@@ -3198,25 +3024,19 @@ void write_trim_reports(const FastpOptions& opt, bool paired, bool adapter_enabl
             "<th>Before (reads / bases)</th><th>After (reads / bases)</th>"
             "<th>Passed / LowQ / N / Short / Dimer</th><th>Adapter trimmed</th>"
             "<th>Singletons</th><th>Dup rate</th>%s</tr>",
-            static_cast<unsigned long long>(pre_reads), static_cast<unsigned long long>(pre_bases),
-            100.0 * rate(pre_q20, pre_bases), 100.0 * rate(pre_q30, pre_bases), 100.0 * rate(pre_gc, pre_bases),
-            static_cast<unsigned long long>(post_reads), static_cast<unsigned long long>(post_bases),
-            100.0 * rate(post_q20, post_bases), 100.0 * rate(post_q30, post_bases), 100.0 * rate(post_gc, post_bases),
-            static_cast<unsigned long long>(total_st.filter_counts[PASS_FILTER]),
-            static_cast<unsigned long long>(total_st.filter_counts[FAIL_QUALITY]),
-            static_cast<unsigned long long>(total_st.filter_counts[FAIL_N_BASE]),
-            static_cast<unsigned long long>(total_st.filter_counts[FAIL_LENGTH]),
-            static_cast<unsigned long long>(total_st.filter_counts[FAIL_ADAPTER_DIMER]),
-            static_cast<unsigned long long>(total_st.adapter_trimmed_reads),
-            static_cast<unsigned long long>(total_st.adapter_trimmed_bases),
-            static_cast<unsigned long long>(total_st.singletons_discarded),
-            100.0 * total_dup_rate,
+            u(pre.reads), u(pre.bases), 100.0 * ratio(pre.q20, pre.bases),
+            100.0 * ratio(pre.q30, pre.bases), 100.0 * ratio(pre.gc, pre.bases),
+            u(post.reads), u(post.bases), 100.0 * ratio(post.q20, post.bases),
+            100.0 * ratio(post.q30, post.bases), 100.0 * ratio(post.gc, post.bases),
+            u(total_st.filter_counts[PASS_FILTER]), u(total_st.filter_counts[FAIL_QUALITY]),
+            u(total_st.filter_counts[FAIL_N_BASE]), u(total_st.filter_counts[FAIL_LENGTH]),
+            u(total_st.filter_counts[FAIL_ADAPTER_DIMER]),
+            u(total_st.adapter_trimmed_reads), u(total_st.adapter_trimmed_bases),
+            u(total_st.singletons_discarded), 100.0 * total_dup_rate,
             paired ? "<th>Insert peak</th>" : "");
         for (const auto& fr : files) {
-            const uint64_t f_pre_r = fr.stats.pre1.reads + (paired ? fr.stats.pre2.reads : 0);
-            const uint64_t f_pre_b = fr.stats.pre1.bases + (paired ? fr.stats.pre2.bases : 0);
-            const uint64_t f_post_r = fr.stats.post1.reads + (paired ? fr.stats.post2.reads : 0);
-            const uint64_t f_post_b = fr.stats.post1.bases + (paired ? fr.stats.post2.bases : 0);
+            const auto file_pre = both_mates(fr.stats.pre1, fr.stats.pre2);
+            const auto file_post = both_mates(fr.stats.post1, fr.stats.post2);
             const std::string input_label = paired ? (fr.first_path + ", " + fr.second_path) : fr.first_path;
             const std::string adapter_label = !adapter_enabled ? "none"
                 : paired ? ((fr.adapter1.empty() ? "unspecified" : fr.adapter1) + " / " +
@@ -3230,17 +3050,12 @@ void write_trim_reports(const FastpOptions& opt, bool paired, bool adapter_enabl
                 fr.index, html_escape(input_label).c_str(),
                 fr.poly_g_enabled ? "on" : "off", fr.poly_g_mode.c_str(),
                 html_escape(adapter_label).c_str(),
-                static_cast<unsigned long long>(f_pre_r), static_cast<unsigned long long>(f_pre_b),
-                static_cast<unsigned long long>(f_post_r), static_cast<unsigned long long>(f_post_b),
-                static_cast<unsigned long long>(fr.stats.filter_counts[PASS_FILTER]),
-                static_cast<unsigned long long>(fr.stats.filter_counts[FAIL_QUALITY]),
-                static_cast<unsigned long long>(fr.stats.filter_counts[FAIL_N_BASE]),
-                static_cast<unsigned long long>(fr.stats.filter_counts[FAIL_LENGTH]),
-                static_cast<unsigned long long>(fr.stats.filter_counts[FAIL_ADAPTER_DIMER]),
-                static_cast<unsigned long long>(fr.stats.adapter_trimmed_reads),
-                static_cast<unsigned long long>(fr.stats.adapter_trimmed_bases),
-                static_cast<unsigned long long>(fr.stats.singletons_discarded),
-                100.0 * fr.dup_rate());
+                u(file_pre.reads), u(file_pre.bases), u(file_post.reads), u(file_post.bases),
+                u(fr.stats.filter_counts[PASS_FILTER]), u(fr.stats.filter_counts[FAIL_QUALITY]),
+                u(fr.stats.filter_counts[FAIL_N_BASE]), u(fr.stats.filter_counts[FAIL_LENGTH]),
+                u(fr.stats.filter_counts[FAIL_ADAPTER_DIMER]),
+                u(fr.stats.adapter_trimmed_reads), u(fr.stats.adapter_trimmed_bases),
+                u(fr.stats.singletons_discarded), 100.0 * fr.dup_rate());
             if (paired) std::fprintf(hf, "<td>%d</td>", compute_insert_peak(fr.stats));
             std::fprintf(hf, "</tr>");
         }
@@ -3265,8 +3080,8 @@ void write_trim_reports(const FastpOptions& opt, bool paired, bool adapter_enabl
         for (size_t i = 0; i < files.size(); ++i) {
             const auto& fr = files[i];
             const bool file_adapter_cut = adapter_enabled && (paired || !fr.adapter1.empty());
-            const std::string fcmd = build_file_command(opt, paired, adapter_enabled, fr.first_path,
-                                                        fr.second_path, fr.poly_g_enabled);
+            const std::string fcmd = build_command(opt, paired, adapter_enabled, fr.first_path,
+                                                   fr.second_path, poly_g_flag(fr.poly_g_enabled));
             std::fprintf(jf, "    {\n");
             std::fprintf(jf, "      \"index\": %zu,\n", fr.index);
             std::fprintf(jf, "      \"input1\": \"%s\",\n", json_escape(fr.first_path).c_str());
@@ -4015,9 +3830,8 @@ struct NativeTrimStream::Impl {
                 while (idx < cur && !first_err_i.compare_exchange_weak(cur, idx, std::memory_order_relaxed)) {}
             };
 
-            #pragma omp parallel num_threads(active_threads)
-            {
-                const int tid = omp_get_thread_num();
+            #pragma omp parallel for num_threads(active_threads) schedule(static, 1)
+            for (int tid = 0; tid < active_threads; ++tid) {
                 auto& la = t_a[tid];
                 la.clear();
                 if (paired) t_b[tid].clear();
@@ -4068,8 +3882,8 @@ struct NativeTrimStream::Impl {
                         batch_hashes[i] = DupHashPair{h0, h1};
 
                         int rlen = static_cast<int>(r.seq_len) - front1;
-                        const char* s = (rlen > 0) ? (r.seq + front1) : nullptr;
-                        const char* q = (rlen > 0) ? (r.qual + front1) : nullptr;
+                        const char* s = (rlen >= 0) ? (r.seq + front1) : nullptr;
+                        const char* q = (rlen >= 0) ? (r.qual + front1) : nullptr;
 
                         if (s && poly_g_enabled) trim_poly_g(s, rlen);
 
@@ -4124,10 +3938,11 @@ struct NativeTrimStream::Impl {
 
                         int len1 = static_cast<int>(r1.seq_len) - front1;
                         int len2 = static_cast<int>(r2.seq_len) - front2;
-                        const char* s1 = (len1 > 0) ? (r1.seq + front1) : nullptr;
-                        const char* q1 = (len1 > 0) ? (r1.qual + front1) : nullptr;
-                        const char* s2 = (len2 > 0) ? (r2.seq + front2) : nullptr;
-                        const char* q2 = (len2 > 0) ? (r2.qual + front2) : nullptr;
+                        // As in fastp, a read cut to zero bases is empty but still present.
+                        const char* s1 = (len1 >= 0) ? (r1.seq + front1) : nullptr;
+                        const char* q1 = (len1 >= 0) ? (r1.qual + front1) : nullptr;
+                        const char* s2 = (len2 >= 0) ? (r2.seq + front2) : nullptr;
+                        const char* q2 = (len2 >= 0) ? (r2.qual + front2) : nullptr;
                         const int ft1 = (s1 && front1 > 0) ? front1 : 0;
                         const int ft2 = (s2 && front2 > 0) ? front2 : 0;
 

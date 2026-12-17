@@ -96,6 +96,7 @@ $(BUILD_DIR)/test_selection: $(BUILD_DIR)/test_selection.cpp.o $(BUILD_DIR)/sele
 
 test-host: $(BUILD_DIR)/test_fastq $(BUILD_DIR)/test_selection
 	$(BUILD_DIR)/test_fastq
+	OMP_THREAD_LIMIT=2 $(BUILD_DIR)/test_fastq
 	$(BUILD_DIR)/test_selection
 
 test: test-host $(BIN) $(TEST_BINS)

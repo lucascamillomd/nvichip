@@ -994,6 +994,78 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     auto ov_got = collect_pe({ov1_f}, {ov2_f}, ov_opt);
     check(ov_got == ov_expected, "SIMD analyze_overlap disagreed with scalar fastp reference");
 }
+// Streamed gzip buffer boundaries, and report fields that follow fastp's rules for odd reads.
+void test_native_trim_streaming_and_reports(const Inputs& in) {
+    AlignConfig cfg;
+    cfg.threads = 8;
+    FastpOptions opt;
+    opt.builtin = true;
+    opt.poly_g = {"off"};
+    opt.min_length = 35;
+    opt.report = in.dir / "stream.json";
+    opt.html = in.dir / "stream.html";
+    auto count = [&](const string& r1, const string& r2 = "") {
+        cfg.paired = !r2.empty();
+        FastqPipeline pipe(cfg, {r1}, r2.empty() ? std::vector<string>{} : std::vector<string>{r2}, &opt);
+        double io = 0;
+        size_t n = 0;
+        while (const auto* b = pipe.next(io)) n += b->first.count;
+        return n;
+    };
+    auto report_has = [&](std::string_view text) {
+        std::ifstream f(opt.report);
+        const string json((std::istreambuf_iterator<char>(f)), {});
+        return json.find(text) != string::npos;
+    };
+    // Two members with the first one tiny, so the file takes the streaming path. Stored members
+    // keep the file large enough for background decompression.
+    auto two_members = [&](const string& name, const string& data, size_t split) {
+        in.write(name, data.substr(0, split), "wb0");
+        return in.write(name, data.substr(split), "ab0");
+    };
+
+    // The unterminated last record straddles the end of the first 16 MiB buffer, whether or not
+    // the tiny first member was decoded on its own.
+    const string line = record("r", string(60, 'C') + string(40, 'A'), string(100, 'I'));
+    const size_t full = (16ULL << 20) / line.size();
+    string data;
+    for (size_t i = 0; i < full; ++i) data += line;
+    string last = line.substr(0, line.size() - 1);
+    last.insert(2, (16ULL << 20) - data.size() + line.size(), 'x');
+    data += last;
+    for (const char* adapter : {"auto", "none"}) {
+        opt.adapter = adapter;
+        check(count(two_members("straddle.fq.gz", data, line.size())) == full + 1,
+              "last streamed record was dropped");
+        expect_error([&] { count(two_members("cut.fq.gz", data.substr(0, data.size() - 102), line.size())); },
+                     "truncated record");
+    }
+
+    // Oversized records must fail cleanly at any buffer position.
+    string oversized;
+    for (int i = 0; i < 150; ++i) {
+        const size_t n = 30000 + 977 * static_cast<size_t>(i % 180);
+        oversized += line + record("long", string(n, 'G'), string(n, 'I'));
+    }
+    opt.adapter = "auto";
+    expect_error([&] { count(two_members("long.fq.gz", oversized, line.size())); }, "512 bases");
+
+    // A mate as long as its fixed prefix becomes empty, but fastp still samples its insert size.
+    opt.adapter = "none";
+    opt.front1 = 8;
+    opt.front2 = 0;
+    const auto r1 = in.write("empty1.fq", record("p", string(8, 'A'), string(8, 'I')));
+    const auto r2 = in.write("empty2.fq", record("p", string(20, 'A'), string(20, 'I')));
+    check(count(r1, r2) == 0 && report_has("\"unknown\": 1,"), "empty mate left the insert-size sample");
+    opt.front1.reset();
+    opt.front2.reset();
+
+    // fastp counts GC from the low three bits of each base, so S and K count and N does not.
+    const string iupac = string(10, 'S') + string(10, 'K') + string(10, 'A') + string(10, 'N');
+    opt.min_length = 1;
+    count(in.write("iupac.fq", record("i", iupac, string(40, 'I'))));
+    check(report_has("\"gc_content\": 0.5\n"), "GC content differs from fastp on ambiguity codes");
+}
 } // namespace
 
 int main() {
@@ -1010,6 +1082,7 @@ int main() {
         test_replay(in);
         test_native_trim(in);
         test_native_trim_multifile_and_prefix(in);
+        test_native_trim_streaming_and_reports(in);
         std::cout << "[PASS] FASTQ decoding, file integrity and paired reads\n";
         return 0;
     } catch (const std::exception& e) {
