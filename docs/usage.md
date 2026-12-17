@@ -58,7 +58,7 @@ In end-to-end mode, if only one mate has too many exact hits to list, nvichip fi
 
 The [paired search in Bowtie2](https://github.com/BenLangmead/bowtie2/blob/v2.5.5/aligner_sw_driver.cpp#L2428-L2454) informed the threshold for competing alignments. Search order, tie breaking, gap placement and mapping quality can differ.
 
-With default end-to-end scoring, nvichip keeps competitors within four score points of a perfect pair when it calculates MAPQ. This reduces confidence in nearly identical copies. A single mismatch below Phred 30 can increase MAPQ relative to Bowtie2's scoring rule when both mates independently support the same placement and both score poorly at the alternative. Specifying `--score-min` bypasses these two adjustments. Overlapping mates that share a substitution can also support higher MAPQ. These checks preserve the alignment scores and mismatch tags. See [alignment accuracy](../README.md#alignment-accuracy) for results at MAPQ 30.
+With default end-to-end scoring, nvichip keeps competitors within four score points of a perfect pair when it calculates MAPQ. This reduces confidence in nearly identical copies. A single mismatch below Phred 30 can increase MAPQ relative to Bowtie2's scoring rule when both mates independently support the same placement and both score poorly at the alternative. Specifying `--score-min` bypasses these two adjustments. Overlapping mates that share a substitution can also support higher MAPQ. These checks preserve the alignment scores and mismatch tags. See [alignment accuracy](#alignment-accuracy) for results at MAPQ 30.
 
 ## Filter and call peaks
 
@@ -75,8 +75,8 @@ ChIP-seq and Mint-ChIP fragments come from sonication and fit within 500 bp, so 
 Duplicate selection groups single reads by strand and 5' coordinate and pairs by both 5' coordinates, regardless of mate order. The highest sum of Phred scores of at least 15 wins. Input order breaks ties. `--usable-cap` samples the filtered library.
 
 - Narrow peaks use the paired fragment length or an estimated single-end extension. For dovetail pairs, the pileup uses the distance between aligned 5' ends. Overlap counts use the outer alignment span.
-- `--broad` selects broad peaks. The defaults for `run`, `batch` and `callpeaks` are genome-wide background, a second cutoff of 0.10 and a 2,000 bp extension for fixed pileups. Use `--broad-bg local` for local background.
-- Paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize` alone leaves this mode active. In `run`, `batch` or `callpeaks`, use `--broad-pileup fixed` to extend mate 1 instead. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans.
+- `--broad` selects broad peaks. The defaults for `run`, `batch` and `callpeaks` are genome-wide background, a second cutoff of 0.10 and a 2,000 bp extension for fixed pileups. Use `--broad-bg local` for local background, including when you compare paired-end calls against MACS3 BEDPE with an input control.
+- Paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize` alone leaves this mode active. In `run`, `batch` or `callpeaks`, use `--broad-pileup fixed` to extend mate 1 instead. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans. With native paired spans, `--shift` must be zero.
 - Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
 
 ### Trim raw reads
@@ -195,6 +195,35 @@ Counts use one-based retained row numbers. Peak IDs preserve the order before ma
 For paired-end peak calls, `peaks.median_span_bp` in `metrics.json` (or `NAME_metrics.json` for `callpeak`) reports the lower median of the selected treatment fragments. This includes fragments outside peaks and excludes controls. After filtering, duplicate handling and any depth sampling, sort the **observed outer spans** in bases and take zero-based index `(n - 1) // 2`. The calculation uses the stored span without adding the TLEN adjustment. For BAMPE input the reader stores the absolute template length as the span.
 
 This QC value does not affect peak calling. It is absent for single-end libraries, alignment-only runs and empty treatments, and is written only when positive.
+
+## Benchmarks
+
+The [README](../README.md#performance) gives the main timings. Both workflows started from the same trimmed FASTQ files and prebuilt index. The single-end library is SRR2922261 and the paired-end library is SRR6267315. We used an NVIDIA RTX 4090 (24 GB), an Intel Core i9-14900KF (24 cores, 32 threads) and 64 GiB of RAM under Ubuntu 22.04 on WSL 2. Peaks alone took 3.74 s for the single-end library and 5.89 s for the paired-end library.
+
+With `--trim`, nvichip ran 4.0 to 6.4 times faster end to end than fastp and nvichip run separately.
+
+### Peak agreement
+
+| Comparison with MACS3 | Result |
+|---|---|
+| Peak calling alone, on identical filtered fragments from five libraries | All 348,205 rows reproduced, including 132,048 broad peaks |
+| Four paired-end fly H3K27ac libraries | Jaccard of 99.80% to 99.89% |
+| Top 1,000 peaks in each fly library | 3,990 of 4,000 summits matched exactly |
+| Paired-end mouse library, 31 peaks | All 31 overlapped a MACS3 peak, 14 matched both boundaries and 24 matched the summit |
+| Same mouse library with `--refine-peaks` | Jaccard of 99.86%, 27 exact intervals and 29 exact summits |
+
+Refinement raised the mouse runtime with QC from 5.89 s to 196.24 s in a separate timing test.
+
+### Alignment accuracy
+
+We compared nvichip with Bowtie2 2.5.5 on simulated mouse pairs at MAPQ ≥30.
+
+| Read length (300,000 pairs each) | Correct, nvichip | Correct, Bowtie2 | Incorrect, nvichip | Incorrect, Bowtie2 |
+|---|---:|---:|---:|---:|
+| 2×150 bp | 254,606 | 252,284 | 3 | 0 |
+| 2×50 bp | 258,802 | 257,431 | 64 | 207 |
+
+A correct pair matches the original contig, position and strand of both mates. These simulations do not show which workflow finds more biologically accurate peaks.
 
 ## Run the tests
 

@@ -1,16 +1,28 @@
-# nvichip
+<h1 align="center">nvichip</h1>
 
-nvichip aligns trimmed ChIP-seq reads and calls narrow or broad peaks on an NVIDIA GPU. It writes peaks, quality metrics and per-peak counts directly from FASTQ without intermediate SAM or BAM files.
+<p align="center">
+  Align ChIP-seq reads and call peaks on an NVIDIA GPU.<br>
+  <b>29 million reads to peaks and QC in 3.7 seconds</b> on an RTX 4090.
+</p>
 
-**Contents** &nbsp; [Install](#install) · [Call peaks](#call-peaks) · [Outputs](#outputs) · [Performance](#performance) · [Alignment accuracy](#alignment-accuracy) · [License](#license)
+<p align="center">
+  <img alt="Platform: Linux or WSL 2" src="https://img.shields.io/badge/platform-Linux%20%7C%20WSL%202-5C6470">
+  <img alt="Requires an NVIDIA GPU with CUDA" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-006BA5">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-5C6470"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#call-peaks">Call peaks</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="docs/usage.md">Command guide</a>
+</p>
 
 <a href="docs/workflow.svg"><img src="docs/workflow.svg" width="100%" alt="nvichip uses a Bowtie2 index to align read pairs. It removes duplicates and pairs below MAPQ 30, builds a fragment pileup and calls narrow peaks at q ≤ 0.01 by default. Alignment, filtering and peak statistics feed the QC files."></a>
 
-In this example, crosses mark excluded fragments, dots show expected background and the dashed arrow shows optional alignment export. The CPU decompresses reads, merges peaks and writes files.
-
 ## Install
 
-On Linux or WSL 2, install the NVIDIA driver and [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). Check that `nvidia-smi` and `nvcc --version` work. The commands below use Ubuntu.
+You need Linux or WSL 2, the NVIDIA driver and the [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). On Ubuntu:
 
 ```bash
 sudo apt update
@@ -23,92 +35,43 @@ export PATH="$HOME/.local/bin:$PATH"
 nvichip --version
 ```
 
-The [default build](docs/usage.md#build-options) targets your GPU and installs to `~/.local/bin`.
+See [build options](docs/usage.md#build-options) for other GPUs and install paths.
 
 ## Call peaks
 
-Use a Bowtie2 `.bt2` index or build one with `bowtie2-build reference.fa genome`. Pass its prefix to `-x`. Large `.bt2l` indexes are unsupported.
-
-Supply trimmed FASTQ by default. For raw FASTQ, use [`--trim`](docs/usage.md#trim-raw-reads) for built-in fastp 1.3.6-compatible trimming (4.0×–6.4× faster end-to-end than separate fastp + nvichip, with no external trimmer required) or `--fastp EXE` to stream an external binary.
-
-This paired-end H3K27ac example writes narrow peaks and QC to `acetylation/`.
+Supply trimmed FASTQ files and a Bowtie2 `.bt2` index. Large `.bt2l` indexes are unsupported.
 
 ```bash
+bowtie2-build reference.fa genome  # skip if you have an index
 nvichip run -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz \
   --very-sensitive -p 14 -o acetylation
 ```
 
-<details>
-<summary>Single-end reads, broad peaks and input controls</summary>
+This writes `peaks.narrowPeak`, `metrics.json` and `per_peak_counts.tsv` to `acetylation/`.
 
-```bash
-nvichip run -x genome -U chip.fastq.gz --control-u input.fastq.gz \
-  --broad --peaks-only -o methylation
-```
-
-`--broad` calls broad peaks, so this writes only `methylation/peaks.broadPeak`.
-
-Use `--control-1` and `--control-2` for paired controls. For single-end narrow peaks, nvichip estimates fragment length unless you specify `--extsize N` in base pairs.
-
-Paired-end broad calls use each observed fragment span by default (`--broad-pileup native`). For a comparison with MACS3 BEDPE and an input control, also set `--broad-bg local`. The default broad background is genome-wide.
-
-To smooth paired-end broad calls in `run`, `batch` or `callpeaks`, use `--broad-pileup fixed`. This extends the first mate by 2,000 bp unless you supply `--extsize N`. With native paired spans, `--extsize` does not override the observed fragment and `--shift` must be zero. Single-end broad calls use fixed extension.
-
-</details>
-
-## Outputs
-
-| File | Contents |
+| Goal | Option |
 | --- | --- |
-| `peaks.narrowPeak` or `peaks.broadPeak` | Retained peaks |
-| `metrics.json` | Alignment rate, duplicates, fraction of reads in peaks (FRiP) and timings |
-| `per_peak_counts.tsv` | Total fragments and marked duplicates per peak |
+| Align single-end reads | `-U chip.fastq.gz` |
+| Add an input control | `--control-u`, or `--control-1` and `--control-2` for pairs |
+| Call [broad peaks](docs/usage.md#filter-and-call-peaks) | `--broad` |
+| Trim [raw reads](docs/usage.md#trim-raw-reads) | `--trim` |
+| [Realign pairs near peaks](docs/usage.md#refine-paired-end-peaks) with Bowtie2 | `--refine-peaks` |
+| Save alignments | `-S reads.sam` or `--emit-bam reads.bam` |
 
-<details>
-<summary>Save alignments or filtered fragments</summary>
+`--refine-peaks` cannot be combined with `--trim`, `-S` or `--emit-bam`.
 
-Add `-S reads.sam` or `--emit-bam reads.bam` for unfiltered treatment alignments, or `--emit-cgf filtered.cgf` for filtered fragments. All work with `--peaks-only`, which skips QC and counts.
-
-</details>
-
-<details>
-<summary>Refine paired-end peaks with Bowtie2</summary>
-
-[`--refine-peaks`](docs/usage.md#refine-paired-end-peaks) uses Bowtie2 on the CPU to realign mapped pairs near preliminary peaks. It requires HTSlib and supports `--emit-cgf`. Omit refinement for SAM or BAM export.
-
-</details>
-
-The [command guide](docs/usage.md) covers [batch runs](docs/usage.md#batch-runs), `nvichip bowtie2`, `nvichip macs3 callpeak` and [differences from Bowtie2](docs/usage.md#mapping-differences).
+The [command guide](docs/usage.md) covers [batch runs](docs/usage.md#batch-runs), [output files](docs/usage.md#output-files) and [differences from Bowtie2](docs/usage.md#mapping-differences).
 
 ## Performance
 
-nvichip produced peaks and QC in **3.70 s for 29.29 million single-end reads** (137× speedup) and **5.92 s for 9.44 million pairs** (236×). Peaks alone took 3.74 s and 5.89 s.
-
 | Mouse library | nvichip | Bowtie2 + samtools + MACS3 | Speedup | Shared peak bases (Jaccard) |
 | --- | ---: | ---: | ---: | ---: |
-| Single-end, 29.29 million reads (SRR2922261) | 3.70 s | 507.5 s | 137× | 99.79% |
-| Paired-end, 9.44 million pairs (SRR6267315) | 5.92 s | 1,398.8 s | 236× | 98.05% |
+| 29.29 million single-end reads | **3.70 s** | 507.5 s | **137×** | 99.79% |
+| 9.44 million read pairs | **5.92 s** | 1,398.8 s | **236×** | 98.05% |
 
-Both workflows started from the same trimmed FASTQ files and prebuilt index. nvichip times are medians of four runs. Each CPU time comes from one run that also wrote alignments and extra QC reports. We used an NVIDIA RTX 4090 (24 GB), an Intel Core i9-14900KF (24 cores, 32 threads) and 64 GiB of RAM under Ubuntu 22.04 on WSL 2.
+nvichip times are medians of four runs. Each CPU time is one run that also wrote alignments and extra QC reports. The paired-end library yielded only 31 peaks, so a few bases can shift its Jaccard score.
 
-### Peak agreement
-
-Across four paired-end fly H3K27ac libraries, base-pair Jaccard ranged from 99.80% to 99.89%. Among the top 1,000 peaks per library, 3,990 of 4,000 summits matched exactly.
-
-To test peak calling alone, we supplied identical filtered fragments from five libraries. nvichip reproduced all 348,205 MACS3 rows, including 132,048 broad peaks.
-
-The paired-end mouse library yielded only 31 peaks, so a few bases can shift its score. All 31 overlapped a MACS3 peak. Both boundaries matched for 14 peaks and the summit matched for 24. In a separate timing test, `--refine-peaks` raised Jaccard from 98.05% to 99.86%, with 27 exact intervals and 29 exact summits. Runtime with QC rose from 5.89 s to 196.24 s.
-
-## Alignment accuracy
-
-At MAPQ ≥30, nvichip retained **3,693 more correct pairs and 140 fewer incorrect pairs** than Bowtie2 2.5.5 across 600,000 simulated mouse pairs.
-
-| Read length (300,000 pairs each) | Correct, nvichip | Correct, Bowtie2 | Incorrect, nvichip | Incorrect, Bowtie2 |
-| --- | ---: | ---: | ---: | ---: |
-| 2×150 bp | 254,606 | 252,284 | 3 | 0 |
-| 2×50 bp | 258,802 | 257,431 | 64 | 207 |
-
-Correct placements match both mates' original contig, position and strand. These simulations cannot establish which workflow finds more biologically accurate peaks.
+In 600,000 simulated mouse pairs at MAPQ ≥30, nvichip kept 3,693 more correct pairs and 140 fewer incorrect pairs than Bowtie2. See the [benchmark details](docs/usage.md#benchmarks).
 
 ## License
 
