@@ -555,7 +555,7 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     mf_opt.html = in.dir / "mf_auto.html";
     auto mf_reads = collect_se({fa, f_empty, fb, fc}, mf_opt, cfg);
 
-    // Compare against running each file independently and concatenating!
+    // Compare against running each file independently and concatenating.
     std::vector<std::pair<string, string>> concat_reads;
     for (const auto& p : {fa, f_empty, fb, fc}) {
         FastpOptions one = mf_opt;
@@ -591,7 +591,7 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     check(pg_reads[10200].second == frag40.substr(0, 37), "per-file poly-g on overrode @SRR");
     check(pg_reads[20400].second.size() == 60, "per-file poly-g off overrode @NS on file 2");
 
-    // Independent per-file duplication Bloom filter: identical unique reads in two files -> 0% dup in each!
+    // Independent per-file duplication Bloom filter: identical unique reads in two files -> 0% dup in each.
     string dup_data;
     for (int i = 0; i < 200; ++i)
         dup_data += record("r" + std::to_string(i), make_rand_seq(777 + i, 60), string(60, 'I'));
@@ -608,7 +608,7 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     {
         std::ifstream jf(dup_opt.report);
         string text((std::istreambuf_iterator<char>(jf)), {});
-        // Every duplication rate (top-level and both files) must be 0!
+        // Every duplication rate (top-level and both files) must be 0.
         size_t pos = 0;
         int rate_count = 0;
         while ((pos = text.find("\"rate\": ", pos)) != string::npos) {
@@ -620,7 +620,7 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     }
 
     // 2. Multi-file PE: independent insert-size sampling reset per file, independent poly-G, exact concat match.
-    //    Each pair has 1500 pairs so Pair 1 would sample 0 pairs if frag_idx didn't reset per file!
+    //    Each pair has 1500 pairs so Pair 1 would sample 0 pairs if frag_idx didn't reset per file.
     string pe0_1, pe0_2, pe1_1, pe1_2;
     for (int i = 0; i < 1500; ++i) {
         string frag80 = make_rand_seq(100000 + i, 80);
@@ -742,7 +742,7 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     check(g4_reads.size() == 1 && g4_reads[0].second == frag40.substr(0, 35) + "GGGGGG",
           "prefix GGGG must be stripped before poly-G check");
 
-    // Prefix mismatch errors: exact 1-based record number in file 1, file 2, short read, and parallel chunk!
+    // Prefix mismatch errors: exact 1-based record number in file 1, file 2, short read, and parallel chunk.
     const auto bad_r1 = in.write("bad_p1.fq", record("r1", "GATT" + frag40, string(44, 'I')));
     expect_error([&] { collect_se({bad_r1}, pref_opt, cfg); }, "FASTQ record 1");
 
@@ -765,7 +765,7 @@ void test_native_trim_multifile_and_prefix(const Inputs& in) {
     expect_error([&] { collect_se({par_bad_file}, pref_opt, cfg); }, "FASTQ record 17");
 
     // 4. Async streaming gzip stress test (> 300 KiB compressed to trigger double-buffered async reader)
-    //    Compare plain vs gzipped SE and PE outputs bit-for-bit!
+    //    Compare plain vs gzipped SE and PE outputs bit-for-bit.
     string big1, big2;
     big1.reserve(4000000);
     big2.reserve(4000000);

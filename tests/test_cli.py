@@ -385,7 +385,7 @@ def build_tiny_bt2_index(work, prefix, sequence):
     n_k = 1 << (2 * ftab_chars)
     ftab = [0] * (n_k + 1)
     # Count exact 6-mer occurrences across positions 0..n-6; pad suffixes in n-5..n-1 using sentinel
-    # Actually scan SA directly to find exact lexicographic lower bounds!
+    # Actually scan SA directly to find exact lexicographic lower bounds.
     kmer_vals = []
     for row in range(n):
         pos = sa[row]
@@ -455,11 +455,10 @@ def check_trim_gpu_end_to_end(binary, work):
     ad2 = "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"
 
     # Build 3 SE treatment files + 2 SE control files forming a clear enriched peak around 5000..5300.
-    # File 0: @SRR (poly-G forced ON), adapter ad1; File 1: @NS (poly-G forced OFF), adapter ad2;
-    # File 2: @SRR (poly-G forced ON), no adapter.
-    # Controls: File 0 (@NS forced OFF), File 1 (@SRR forced ON).
+    # Poly-G is forced against each header's default. Files this small cannot auto-detect an
+    # adapter, so the run names one.
     t_raw, t_trimmed = [], []
-    for k, (hdr, pg_on, ad) in enumerate([("SRR1", True, ad1), ("NS1", False, ad2), ("SRR2", True, "")]):
+    for k, (hdr, pg_on) in enumerate([("SRR1", True), ("NS1", False), ("SRR2", True)]):
         raw_path = work / f"se_t{k}.fq.gz"
         trim_path = work / f"se_t{k}_pre.fq.gz"
         with gzip.open(raw_path, "wt") as rf, gzip.open(trim_path, "wt") as tf:
@@ -470,8 +469,8 @@ def check_trim_gpu_end_to_end(binary, work):
                     # Poly-G tail: trimmed only when pg_on is True
                     raw_seq = frag[:36] + "AC" + "G" * 22
                     trimmed_seq = frag[:36] + "AC" if pg_on else raw_seq
-                elif ad and i % 3 == 0:
-                    raw_seq = frag + ad[:20]
+                elif i % 3 == 0:
+                    raw_seq = frag + ad1[:20]
                     trimmed_seq = frag
                 else:
                     raw_seq = ref[pos:pos + 60] if i % 2 == 0 else rc(ref[pos + 100:pos + 160])
@@ -500,29 +499,7 @@ def check_trim_gpu_end_to_end(binary, work):
         c_raw.append(str(raw_path))
         c_trimmed.append(str(trim_path))
 
-    # Run with pre-trimmed file list vs multi-file --trim (using explicit --trim-adapter none on file 2?
-    # Note: <10,000 reads won't auto-detect adapter, so test explicit ad1 on all or none + poly-G per file!)
-    # First: verify exact match with --trim-adapter none and per-file poly-G (on,off,on / off,on)!
-    # Regenerate files without ad1/ad2 dependency for the --trim-adapter none comparison, and also test ad1!
-    for k, (hdr, pg_on, ad) in enumerate([("SRR1", True, ad1), ("NS1", False, ad1), ("SRR2", True, ad1)]):
-        raw_path = work / f"se_t{k}.fq.gz"
-        trim_path = work / f"se_t{k}_pre.fq.gz"
-        with gzip.open(raw_path, "wt") as rf, gzip.open(trim_path, "wt") as tf:
-            for i in range(60):
-                pos = 5000 + (k * 60 + i) % 140
-                frag = ref[pos:pos + 40] if i % 2 == 0 else rc(ref[pos + 120:pos + 160])
-                if i == 0:
-                    raw_seq = frag[:36] + "AC" + "G" * 22
-                    trimmed_seq = frag[:36] + "AC" if pg_on else raw_seq
-                elif i % 3 == 0:
-                    raw_seq = frag + ad[:20]
-                    trimmed_seq = frag
-                else:
-                    raw_seq = ref[pos:pos + 60] if i % 2 == 0 else rc(ref[pos + 100:pos + 160])
-                    trimmed_seq = raw_seq
-                rf.write(f"@{hdr}:t{k}_{i}\n{raw_seq}\n+\n{'I' * len(raw_seq)}\n")
-                tf.write(f"@{hdr}:t{k}_{i}\n{trimmed_seq}\n+\n{'I' * len(trimmed_seq)}\n")
-
+    # Pretrimmed file lists and multi-file --trim must give identical results.
     run("run", "-x", "tiny", "-U", ",".join(t_trimmed), "--control-u", ",".join(c_trimmed),
         "--no-spp", "--extsize", "160", "-g", "24000", "--nolambda",
         "-o", "se_pre", "-S", "se_pre/out.sam", "--emit-cgf", "se_pre/out.cgf")

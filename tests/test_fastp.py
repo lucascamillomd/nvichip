@@ -174,7 +174,7 @@ def check_multifile_and_prefix(work, binary, fastp):
     for exp, got in zip(c_exp, nat_c["files"]):
         check_native_report(exp, got, 0, False, is_file_entry=True)
 
-    # Multi-file PE: 2 pairs with independent auto adapter detection, poly-G header decision, and insert-size sampling!
+    # Multi-file PE: 2 pairs with independent auto adapter detection, poly-G header decision, and insert-size sampling.
     pe_r1, pe_r2, pe_t1, pe_t2, pe_exp, pe_singles = [], [], [], [], [], []
     for k, (hdr, isize) in enumerate([("NS5", 80), ("SRR5", 86)]):
         r1n, r2n = f"mp{k}_1.fq.gz", f"mp{k}_2.fq.gz"
