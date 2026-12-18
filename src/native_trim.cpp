@@ -1098,7 +1098,8 @@ inline OverlapResult analyze_overlap(const char* s1, int len1, const char* s2, i
     };
 #endif
 
-    if (need_forward) {
+    // With short R1 only the reverse scan tests offset zero, which takes precedence over negative hits.
+    if (need_forward || len1 <= OVERLAP_REQUIRE) {
         if (auto f = scan_forward(); f.overlapped) return f;
         const int start_neg = (len1 > OVERLAP_REQUIRE) ? 1 : 0;
         return scan_reverse(start_neg);

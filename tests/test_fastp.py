@@ -204,6 +204,9 @@ def check_multifile_and_prefix(work, binary, fastp):
         pe_r1.append(r1n); pe_r2.append(r2n)
         pe_t1.append(t1n); pe_t2.append(t2n)
         pe_exp.append(json.loads((work / f"mp{k}_exp.json").read_bytes()))
+        # Above 1,000 pairs fastp's workers race on its duplication filter, so take that rate from one worker.
+        run(fastp, "-i", r1n, "-I", r2n, "--thread", "1", "--json", "one_worker.json", "--html", "one_worker.html")
+        pe_exp[-1]["duplication"] = json.loads((work / "one_worker.json").read_bytes())["duplication"]
         pe_singles.append(sum(len((work / f"mpu{k}_{m}.fq").read_bytes().splitlines()) // 4 for m in (1, 2)))
 
     for label, opts in (

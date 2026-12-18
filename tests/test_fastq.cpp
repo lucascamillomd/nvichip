@@ -1050,6 +1050,26 @@ void test_native_trim_streaming_and_reports(const Inputs& in) {
     opt.adapter = "auto";
     expect_error([&] { count(two_members("long.fq.gz", oversized, line.size())); }, "512 bases");
 
+    // The second 1000-pair pack skips insert-size sampling. A short R1 can match
+    // both offset zero and a negative offset, but only the first match counts.
+    string pad;
+    for (int i = 0; i < 1000; ++i) pad += record("pad");
+    const string q(40, 'I'), a(40, 'A');
+    opt.poly_g = {"on"};
+    opt.min_length = 20;
+    const auto short1 = in.write("short1.fq", pad + record("empty", string(40, 'G'), q)
+        + record("low", "T" + string(39, 'G'), q) + record("dimer", "T" + string(39, 'G'), q)
+        + record("kept", string(30, 'T') + string(10, 'G'), q));
+    const auto long2 = in.write("long2.fq", pad + record("empty", a, q) + record("low", a, string(40, '#'))
+        + record("dimer", string(39, 'A') + "C", q) + record("kept", a, q));
+    check(count(short1, long2) == 1 && report_has("\"total_bases\": 70,"),
+          "zero offset must leave the kept mate intact");
+    check(report_has("\"adapter_dimer_reads\": 2,") && report_has("\"low_quality_reads\": 2,") &&
+          report_has("\"too_short_reads\": 2002,") && report_has("\"singletons_discarded\": 1,"),
+          "short R1 overlap precedence");
+    opt.poly_g = {"off"};
+    opt.min_length = 35;
+
     // A mate as long as its fixed prefix becomes empty, but fastp still samples its insert size.
     opt.adapter = "none";
     opt.front1 = 8;
