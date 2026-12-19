@@ -38,7 +38,27 @@ def check(binary, work):
             assert proc.returncode == 0, (args, proc.returncode, proc.stderr)
 
     run("run", "-xidx", "-Uone", "--emit-cgf", "./one", expect="overwrite an input FASTQ")
+    run("run", "-xidx", "-Uone,two", "-Uthree", "--emit-cgf", "./one", expect="overwrite an input FASTQ")
+    for mate in ("ctrl1", "ctrl2"):
+        run("run", "-xidx", "-1a", "-2b", "--control-1", "ctrl1", "--control-2", "ctrl2",
+            "--control-1", "ctrl3", "--control-2", "ctrl4", "-S", mate, expect="overwrite an input FASTQ")
     run("run", "-xidx", "-Uone", "-Sout", "--emit-cgf", "./out", expect="different output paths")
+    # Check the actual redirected files before opening the index or truncating any output.
+    redirected = work / "redirected.fq"
+    redirected.write_text("@r\nACGT\n+\nIIII\n")
+    with redirected.open("rb") as source, redirected.open("ab") as target:
+        for opts, streams in [
+            (["-U-", "-S", redirected], {"stdin": source}),
+            (["-U", redirected, "-S-"], {"stdout": target}),
+            (["-Uone", "-S-", "--emit-cgf", redirected], {"stdout": target}),
+        ]:
+            proc = subprocess.run([binary, "run", "-xidx", *opts], cwd=work, **streams,
+                                  stderr=subprocess.PIPE, text=True)
+            assert proc.returncode == 1 and "overwrite" in proc.stderr, proc.stderr
+    assert redirected.read_text() == "@r\nACGT\n+\nIIII\n"
+    # Creating the output directory would turn this into an alias of the input.
+    (work / "metrics.json").hardlink_to(redirected)
+    run("run", "-xidx", "-U", redirected, "-o", "new/..", expect="overwrite an input FASTQ")
     (work / "contigs.txt").write_text("chr1\n")
     run("run", "-xidx", "-Uone", "--calling-contigs", "contigs.txt", "-Scontigs.txt",
         expect="overwrite a calling contig list")
@@ -65,6 +85,14 @@ def check(binary, work):
         "two\tchip-seq\tnarrow\tse\tone/peaks.narrowPeak\t-\n"
     )
     run("batch", "-xidx", "--manifest", "collision.tsv", expect="overwrite an input FASTQ")
+    header = "sample_id\tassay\tpeaks\tlayout\tr1\tr2\n"
+    (work / "id.tsv").write_text(header + "sample_id\tchip-seq\tnarrow\tse\tsample_id/metrics.json\t-\n")
+    run("batch", "-xidx", "--manifest", "id.tsv", expect="overwrite an input FASTQ")
+    for sample in ("..", "../other", "/other"):
+        (work / "id.tsv").write_text(f"{sample}\tchip-seq\tnarrow\tse\treads.fq\t-\n")
+        run("batch", "-xidx", "--manifest", "id.tsv", expect="sample ID")
+    (work / "id.tsv").write_text("../other\tchip-seq\tnarrow\tse\tout/metrics.json\t-\t-\t-\tout\n")
+    run("batch", "-xidx", "--manifest", "id.tsv", expect="overwrite an input FASTQ")
     run("bowtie2", "-xidx", "-Uone", "--nofw", "--norc", expect="Cannot combine")
     run("bowtie2", "-xidx", "-Uone", "-u0", expect="--upto")
     run("bowtie2", "-xidx", "-Uone", "-5", "-1", expect="Invalid value")
@@ -81,16 +109,16 @@ def check(binary, work):
     run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-front1", "0", expect="Mint-ChIP")
     run("run", "-xidx", "-Uone", "--trim", "--trim-front1", "0", expect="Mint-ChIP")
     run("run", "-xidx", "-1a", "-2b", "--fastp", "fastp", "--assay", "mint-chip", expect="--fastp-front2")
-    run("run", "-xidx", "-1a", "-2b", "--trim", "--assay", "mint-chip", expect="--fastp-front2")
+    run("run", "-xidx", "-1a", "-2b", "--trim", "--assay", "mint-chip", expect="--trim-front2")
     run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-adapter2", "ACTG", expect="paired reads")
-    run("run", "-xidx", "-Uone", "--trim", "--trim-adapter2", "ACTG", expect="paired reads")
+    run("run", "-xidx", "-Uone", "--trim", "--trim-adapter2", "ACTG", expect="--trim-adapter2 requires paired reads")
     run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-adapter", "AGATN", expect="Invalid adapter")
     run("run", "-xidx", "-Uone", "--trim", "--trim-adapter", "AGATN", expect="Invalid adapter")
     run("run", "-xidx", "-Uone", "--fastp", "fastp", "--fastp-length", "0", expect="Invalid --fastp-length")
     run("run", "-xidx", "-Uone", "--trim", "--trim-length", "0", expect="Invalid --trim-length")
     for extra in (["-u2"], ["-s2"], ["--phred64"], ["-51"], ["--peaks-only"]):
         run("run", "-xidx", "-Uone", "--fastp", "fastp", *extra, expect="full Phred+33")
-        run("run", "-xidx", "-Uone", "--trim", *extra, expect="full Phred+33")
+        run("run", "-xidx", "-Uone", "--trim", *extra, expect="--trim requires full Phred+33")
     for path in ("-", "a,b"):
         run("run", "-xidx", "-U", path, "--fastp", "fastp", expect="one regular FASTQ")
     run("run", "-xidx", "-U", "-", "--trim", expect="regular FASTQ")
@@ -109,7 +137,7 @@ def check(binary, work):
         "--trim-poly-g", "on,off", expect="requires --control-trim-poly-g")
     run("run", "-xidx", "-U", "fq_a.fq,fq_b.fq", "--control-u", "fq_c.fq", "--trim",
         "--trim-poly-g", "on,off", "--control-trim-poly-g", "off,on",
-        expect="expects 1 value or 1 values")
+        expect="expects 1 value for control, got 2")
     run("run", "-xidx", "-U", "fq_a.fq", "--fastp", "fastp", "--fastp-poly-g", "on,off",
         expect="single poly-G mode")
     run("run", "-xidx", "-1", "fq_a.fq,fq_b.fq", "-2", "fq_c.fq,fq_b.fq", "--trim",
@@ -125,14 +153,16 @@ def check(binary, work):
         expect="Invalid sequence for --trim-prefix")
     run("align", "-xidx", "-U", "fq_a.fq", "--trim-prefix", "ACGT", expect="requires run or batch")
     (work / "pe_pref.tsv").write_text("s\tchip-seq\tnarrow\tpe\tfq_a.fq\tfq_b.fq\n")
+    run("batch", "-xidx", "--manifest", "pe_pref.tsv", "--shift", "-3", expect="--shift")
     run("batch", "-xidx", "--manifest", "pe_pref.tsv", "--trim", "--trim-prefix", "ACGT",
         expect="--trim-prefix requires single-end")
     (work / "noctrl.tsv").write_text("s\tchip-seq\tnarrow\tse\tfq_a.fq\t-\n")
+    run("batch", "-xidx", "--manifest", "noctrl.tsv", "--ratio", "2", expect="requires a control")
     run("batch", "-xidx", "--manifest", "noctrl.tsv", "--trim", "--control-trim-poly-g", "off",
         expect="requires control FASTQ")
     (work / "fastp.json").write_text("protected")
     run("run", "-xidx", "-1fastp.json", "-2fastp.json", "--fastp", "fastp", expect="distinct R1 and R2")
-    run("run", "-xidx", "-1fastp.json", "-2fastp.json", "--trim", expect="distinct R1 and R2")
+    run("run", "-xidx", "-1fastp.json", "-2fastp.json", "--trim", expect="--trim requires distinct R1 and R2")
     run("run", "-xidx", "-Ufastp.json", "--fastp", "fastp", expect="overwrite an input FASTQ")
     run("run", "-xidx", "-Ufastp.json", "--trim", expect="overwrite an input FASTQ")
     assert (work / "fastp.json").read_text() == "protected"
@@ -208,6 +238,15 @@ def check(binary, work):
         "--fe-cutoff", "1000", "-o", "auto")
     assert json.loads((work / "auto/NA_metrics.json").read_text())["peaks"]["treatment_fragments"] == 2
     assert not (work / "auto/NA_peaks.narrowPeak").read_bytes()
+    # Keep the first two tags per strand and 5' position. The last member
+    # of each group is longer, so the mean also checks which rows survived.
+    plus = [f"chr1\t100\t{end}\tr\t0\t+\n" for end in (130, 150, 190)]
+    minus = [f"chr1\t{start}\t100\tr\t0\t-\n" for start in (60, 40, 10)]
+    for label, tags in (("sorted", plus + minus), ("mixed", [t for pair in zip(plus, minus) for t in pair])):
+        (work / "strands.bed").write_text("".join(tags))
+        run("callpeak", "-tstrands.bed", "--keep-dup", "2", "--nomodel", "-o", label)
+        info = json.loads((work / label / "NA_metrics.json").read_text())["peaks"]
+        assert info["treatment_fragments"] == 4 and info["tsize_used"] == 45, info
     (work / "bad.bedpe").write_text("chr1\t1\t2\tchr1\t10\t20\n")
     run("callpeak", "-t", "bad.bedpe", expect="three-column BEDPE")
     (work / "bad.bed").write_text("chr1\t10\t20\tname\t0\t.\n")
@@ -320,6 +359,9 @@ def check(binary, work):
     run("callpeaks", "-t", "paired.cgf", "--broad", "--broad-pileup", "other", expect="native or fixed")
     run("callpeak", "-t", "paired.cgf", "--broad", "--broad-pileup", "fixed", expect="native paired spans")
     run("run", "-xidx", "-1one", "-2two", "--broad", "--shift", "1", expect="--shift")
+    run("run", "-xidx", "-1one", "-2two", "--shift", "1", expect="--shift")
+    run("run", "-xidx", "-1one", "-2two", "--broad", "--broad-pileup", "fixed", "--shift", "1",
+        "-Sone", expect="overwrite an input FASTQ")
 
     def peaks(path):
         return (work / path / "peaks.broadPeak").read_text()
@@ -499,11 +541,12 @@ def check_trim_gpu_end_to_end(binary, work):
         c_raw.append(str(raw_path))
         c_trimmed.append(str(trim_path))
 
-    # Pretrimmed file lists and multi-file --trim must give identical results.
+    # Repeated FASTQ options append lanes in the same order as a single comma-separated list.
     run("run", "-x", "tiny", "-U", ",".join(t_trimmed), "--control-u", ",".join(c_trimmed),
         "--no-spp", "--extsize", "160", "-g", "24000", "--nolambda",
         "-o", "se_pre", "-S", "se_pre/out.sam", "--emit-cgf", "se_pre/out.cgf")
-    run("run", "-x", "tiny", "-U", ",".join(t_raw), "--control-u", ",".join(c_raw),
+    run("run", "-x", "tiny", "-U", ",".join(t_raw[:2]), "-U", t_raw[2],
+        "--control-u", c_raw[0], "--control-u", c_raw[1],
         "--trim", "--trim-adapter", ad1, "--trim-poly-g", "on,off,on", "--control-trim-poly-g", "off,on",
         "--no-spp", "--extsize", "160", "-g", "24000", "--nolambda",
         "-o", "se_trim", "-S", "se_trim/out.sam", "--emit-cgf", "se_trim/out.cgf")
@@ -548,7 +591,7 @@ def check_trim_gpu_end_to_end(binary, work):
 
     run("run", "-x", "tiny", "-1", ",".join(pe_p1), "-2", ",".join(pe_p2),
         "-g", "24000", "--nolambda", "-o", "pe_pre", "-S", "pe_pre/out.sam", "--emit-cgf", "pe_pre/out.cgf")
-    run("run", "-x", "tiny", "-1", ",".join(pe_t1), "-2", ",".join(pe_t2),
+    run("run", "-x", "tiny", "-1", pe_t1[0], "-2", pe_t2[0], "-1", pe_t1[1], "-2", pe_t2[1],
         "--trim", "--trim-adapter", ad1, "--trim-adapter2", ad2, "--trim-poly-g", "auto",
         "-g", "24000", "--nolambda", "-o", "pe_trim", "-S", "pe_trim/out.sam", "--emit-cgf", "pe_trim/out.cgf")
     assert scientific(work / "pe_pre/metrics.json") == scientific(work / "pe_trim/metrics.json")

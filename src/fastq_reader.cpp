@@ -521,7 +521,7 @@ struct FastqPipeline::Impl {
         std::exception_ptr error;
     };
     std::vector<Slot> slots;
-    uint32_t capacity;
+    uint32_t batch_size, capacity;
     uint64_t skip, remaining;
     std::unique_ptr<FastqReader> single;
     std::unique_ptr<PairedFastqReader> pair;
@@ -540,7 +540,10 @@ struct FastqPipeline::Impl {
         skip = config.input.skip;
         remaining = config.input.upto;
         const int requested = config.batch_size > 0 ? config.batch_size : 524288;
-        capacity = second.empty() ? requested : std::min(requested, 262144);
+        batch_size = paired ? std::min(requested, 262144) : requested;
+        // Only emitted reads need GPU workspace. Keep the full decoder batch
+        // size for large --skip values even when --upto is small.
+        capacity = std::clamp<uint64_t>(remaining, 1, batch_size);
         if (trim) {
             if (trim->builtin) {
                 if (first.empty() || (!second.empty() && first.size() != second.size()))
@@ -561,7 +564,8 @@ struct FastqPipeline::Impl {
         // without raw strings, allow a queue of at most four million reads.
         // Native trimming, pairs and SAM export use a two-buffer pipeline to
         // keep memory tight and avoid cold page faults across unused slots.
-        size_t depth = (paired || config.emit_sam || native_trim) ? 2 : std::clamp<size_t>((4 << 20) / capacity, 2, 8);
+        size_t depth = (paired || config.emit_sam || native_trim || remaining <= capacity)
+                           ? 2 : std::clamp<size_t>((4 << 20) / capacity, 2, 8);
         slots.resize(depth);
         free_slots.release(depth);
         const size_t reserve_len = native_trim ? 152 : 100;
@@ -599,7 +603,7 @@ struct FastqPipeline::Impl {
     void read(Slot& slot) {
         const auto start = Clock::now();
         auto read_up_to = [&](uint64_t n) {
-            uint32_t limit = std::min<uint64_t>(capacity, n);
+            uint32_t limit = std::min<uint64_t>(batch_size, n);
             // Emit a smaller first batch when native trimming so the GPU begins
             // aligning sooner while batch 1 trims in parallel.
             if (native_trim && batches_emitted == 0 && skip == 0) {

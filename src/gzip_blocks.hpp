@@ -27,12 +27,16 @@ namespace nvichip {
 // release consumed pages incrementally. On any mismatch or oversize stream the
 // streaming inflater resumes at the last verified boundary.
 class GzipBlocks {
+    // libdeflate skips the optional header CRC. Let streaming zlib verify it.
+    static constexpr uint8_t FHCRC = 0x02;
+
     struct Slice {
         size_t src, size, dst, bytes;
     };
 
     static bool decode(const uint8_t* src, size_t size, char* dst, size_t bytes) {
 #ifdef NVICHIP_LIBDEFLATE
+        if (src[3] & FHCRC) return false;
         thread_local std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>
             decoder(libdeflate_alloc_decompressor(), &libdeflate_free_decompressor);
         size_t used = 0, produced = 0;
@@ -95,6 +99,7 @@ class GzipBlocks {
         constexpr size_t MAX_UNCOMPRESSED = 1536ULL << 20;
         if (pos != 0 || !mapping || mapping_size < 18 || mapping_size > MAX_COMPRESSED) return false;
         const auto* data = mapping->data();
+        if (data[3] & FHCRC) return false;
         uint32_t isize = 0;
         std::memcpy(&isize, data + mapping_size - 4, sizeof(isize));
         if (isize == 0 || (mapping_size > (64ULL << 10) && isize < mapping_size) || isize > MAX_UNCOMPRESSED)

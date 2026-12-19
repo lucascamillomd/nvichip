@@ -32,10 +32,14 @@ struct DeviceReads {
     DeviceBuffer<uint16_t> lengths;
     DeviceBuffer<uint8_t> seq, pen;
     uint8_t* staging = nullptr;
+    bool staging_attempted = false;
     cudaEvent_t done[2]{};
 
     explicit DeviceReads(size_t batch_size)
-        : capacity(batch_size * 160), offsets(batch_size), lengths(batch_size), seq(capacity), pen(capacity) {
+        : capacity(batch_size * 160), offsets(batch_size), lengths(batch_size), seq(capacity), pen(capacity) {}
+
+    void prepare_staging() {
+        staging_attempted = true;
         auto rc = cudaMallocHost(&staging, 2 * STAGING_WINDOW);
         if (rc == cudaErrorMemoryAllocation) {
             cudaGetLastError();
@@ -56,7 +60,10 @@ struct DeviceReads {
 
     void upload_bytes(void* dst, const void* src, size_t bytes, const char* label) {
         if (!bytes) return;
-        if (!staging || bytes < (256 << 10)) {
+        // Small transfers never use the two pinned staging buffers.
+        constexpr size_t threshold = 256 << 10;
+        if (bytes >= threshold && !staging_attempted) prepare_staging();
+        if (!staging || bytes < threshold) {
             cuda_check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), label);
             return;
         }

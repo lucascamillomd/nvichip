@@ -42,7 +42,8 @@ nvichip bowtie2 --very-sensitive -x genome -1 chip_R1.fastq.gz -2 chip_R2.fastq.
 
 The `bowtie2` subcommand is optional when the command starts with alignment options. Use regular 32-bit Bowtie2 indexes. Keep the `.1.bt2`, `.2.bt2` and `.4.bt2` files together. Positions must fit signed 32-bit integers.
 
-- Supply adapter-trimmed four-line FASTQ, plain or gzipped. Use comma-separated lane lists in matching order. One stream can use `-` for stdin. Reads can have up to 512 bases after trimming.
+- Supply adapter-trimmed four-line FASTQ, plain or gzipped. One stream can use `-` for stdin. Reads can have up to 512 bases after trimming.
+- List lanes in matching order for each mate. You can repeat treatment and control FASTQ flags, use comma-separated lists, or combine both. For example, `-U a.fq,b.fq -U c.fq` reads all three files in order. Earlier builds kept only the last occurrence of each flag.
 - Use `--phred64` for Phred+64 input. The default is Phred+33. `--ignore-quals` uses the maximum mismatch penalty but preserves base qualities for duplicate selection.
 - `-s` skips reads or pairs across lanes. `-u` limits how many to read after skipping. `-5` and `-3` trim the ends of each mate.
 - `--very-fast`, `--fast`, `--sensitive` and `--very-sensitive` select search effort. Append `-local` for local alignment. The default is sensitive end-to-end alignment.
@@ -74,7 +75,7 @@ ChIP-seq and Mint-ChIP fragments come from sonication and fit within 500 bp, so 
 
 Duplicate selection groups single reads by strand and 5' coordinate and pairs by both 5' coordinates, regardless of mate order. The highest sum of Phred scores of at least 15 wins. Input order breaks ties. `--usable-cap` samples the filtered library.
 
-- Narrow peaks use the paired fragment length or an estimated single-end extension. For dovetail pairs, the pileup uses the distance between aligned 5' ends. Overlap counts use the outer alignment span.
+- Narrow peaks use the paired fragment length or an estimated single-end extension. For paired narrow peaks, `--shift` must be zero. For dovetail pairs, the pileup uses the distance between aligned 5' ends. Overlap counts use the outer alignment span.
 - `--broad` selects broad peaks. The defaults for `run`, `batch` and `callpeaks` are genome-wide background, a second cutoff of 0.10 and a 2,000 bp extension for fixed pileups. Use `--broad-bg local` for local background, including when you compare paired-end calls against MACS3 BEDPE with an input control.
 - Paired-end broad calls use observed fragment spans by default (`--broad-pileup native`). Specifying `--extsize` alone leaves this mode active. In `run`, `batch` or `callpeaks`, use `--broad-pileup fixed` to extend mate 1 instead. Single-end broad calls always use fixed extension and accept the same flags. The MACS3-compatible `callpeak` command retains native paired spans. With native paired spans, `--shift` must be zero.
 - Single-end strand cross-correlation uses a diagnostic sample of up to 15 million reads. Narrow FASTQ runs recheck ambiguous estimates at full depth. Use `--spp-cap 0` for one full-depth pass. A fixed `--extsize` skips automatic narrow peak length selection. The fallback is 200 bp. `--frip-extsize` sets the overlap length for broad single-end calls.
@@ -180,11 +181,13 @@ me	chip-seq	broad	se	chip.fastq.gz	-	input.fastq.gz	-
 nvichip batch -x genome --manifest manifest.tsv --peaks-only -o results
 ```
 
-The default output directories are `results/ac` and `results/me`. An optional ninth field overrides the output directory per library.
+The default output directories are `results/ac` and `results/me`. By default, each sample ID must name a relative subdirectory without `..` components. To set the output directory explicitly, supply it in the optional ninth field. This also lets you use a sample ID that would be invalid as a directory name.
 
 ## Output files
 
 Use a fresh directory for each run. `--peaks-only` writes the retained peak file and any explicit exports. In `run` and `align`, select one of `-S FILE` or `--emit-bam FILE` for the unfiltered treatment alignments. Both accept `-` for stdout. `--emit-cgf FILE` saves the filtered treatment fragments. Alignment exports add CPU traceback work.
+
+nvichip checks for conflicting input and output paths before processing, including regular files redirected to stdin or stdout. Never redirect stdout to an input file. The shell can truncate it before nvichip starts.
 
 By default, `run`, `batch` and `callpeaks` write per-library files.
 
