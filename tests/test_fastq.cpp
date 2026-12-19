@@ -1057,18 +1057,30 @@ void test_native_trim_streaming_and_reports(const Inputs& in) {
     const string q(40, 'I'), a(40, 'A');
     opt.poly_g = {"on"};
     opt.min_length = 20;
-    const auto short1 = in.write("short1.fq", pad + record("empty", string(40, 'G'), q)
+    const string targets1 = record("empty", string(40, 'G'), q)
         + record("low", "T" + string(39, 'G'), q) + record("dimer", "T" + string(39, 'G'), q)
-        + record("kept", string(30, 'T') + string(10, 'G'), q));
-    const auto long2 = in.write("long2.fq", pad + record("empty", a, q) + record("low", a, string(40, '#'))
-        + record("dimer", string(39, 'A') + "C", q) + record("kept", a, q));
+        + record("kept", string(30, 'T') + string(10, 'G'), q);
+    const string targets2 = record("empty", a, q) + record("low", a, string(40, '#'))
+        + record("dimer", string(39, 'A') + "C", q) + record("kept", a, q);
+    const auto short1 = in.write("short1.fq", pad + targets1);
+    const auto long2 = in.write("long2.fq", pad + targets2);
     check(count(short1, long2) == 1 && report_has("\"total_bases\": 70,"),
           "zero offset must leave the kept mate intact");
     check(report_has("\"adapter_dimer_reads\": 2,") && report_has("\"low_quality_reads\": 2,") &&
           report_has("\"too_short_reads\": 2002,") && report_has("\"singletons_discarded\": 1,"),
           "short R1 overlap precedence");
-    opt.poly_g = {"off"};
+
+    // At 35 bp all four pairs fail. Insert-size sampling must not change the
+    // reason for rejection or whether the surviving mate counts as a singleton.
     opt.min_length = 35;
+    for (bool sampled : {true, false}) {
+        const auto r1 = sampled ? in.write("sample1.fq", targets1 + pad) : short1;
+        const auto r2 = sampled ? in.write("sample2.fq", targets2 + pad) : long2;
+        check(count(r1, r2) == 0 && report_has("\"adapter_dimer_reads\": 2,") &&
+              report_has("\"low_quality_reads\": 2,") && report_has("\"too_short_reads\": 2004,") &&
+              report_has("\"singletons_discarded\": 2,"), "discarded short R1 accounting");
+    }
+    opt.poly_g = {"off"};
 
     // A mate as long as its fixed prefix becomes empty, but fastp still samples its insert size.
     opt.adapter = "none";
