@@ -18,7 +18,7 @@
   <a href="docs/usage.md">Command guide</a>
 </p>
 
-<a href="docs/workflow.svg"><img src="docs/workflow.svg" width="100%" alt="nvichip uses a Bowtie2 index to align read pairs. It removes duplicates and pairs below MAPQ 30, builds a fragment pileup and calls narrow peaks at q ≤ 0.01 by default. Alignment, filtering and peak statistics feed the QC files."></a>
+<a href="docs/workflow.svg"><img src="docs/workflow.svg" width="100%" alt="nvichip aligns read pairs with a Bowtie2 index on an NVIDIA GPU, removes duplicates and pairs below MAPQ 30, and calls peaks from the fragment pileup at q ≤ 0.01. Reads come as trimmed FASTQ, or as raw FASTQ that nvichip trims on the CPU with --trim. It writes peaks, counts per peak and QC metrics, and can export SAM or BAM."></a>
 
 ## Install
 
