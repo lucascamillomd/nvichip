@@ -137,6 +137,11 @@ void call_and_write(CliArgs& a, const std::vector<ContigInfo>& contigs,
     }
 }
 
+void validate_shift(const CliArgs& a) {
+    if (a.align.paired && a.peak.shift && (a.peak.mark_class == MarkClass::Narrow || a.peak.broad_paired_spans))
+        throw std::runtime_error("--shift must be zero for paired fragment pileups");
+}
+
 int run_callpeaks_subcmd(CliArgs& a) {
     const auto start = Clock::now();
     if (a.treat_files.empty()) throw std::runtime_error("Peak calling requires treatment input (-t)");
@@ -145,13 +150,12 @@ int run_callpeaks_subcmd(CliArgs& a) {
     std::vector<ContigInfo> contigs;
     a.align.paired = a.paired_flag;
     load_peak_input(a.treat_files, a.format, a.align.threads, a.align.paired, treat, contigs);
+    validate_shift(a);
     const bool has_ctrl = !a.control_files.empty();
     if (has_ctrl) {
         bool paired = a.align.paired;
         load_peak_input(a.control_files, a.format, a.align.threads, paired, ctrl, contigs);
     }
-    if (a.align.paired && a.peak.shift && (a.peak.mark_class == MarkClass::Narrow || a.peak.broad_paired_spans))
-        throw std::runtime_error("--shift must be zero for paired fragment pileups");
     if (!a.peak.effective_genome_size && !contigs.empty() && contigs.front().length == INT32_MAX)
         a.peak.effective_genome_size = 2913022398LL; // MACS3 hs default when BED lacks a dictionary
     if (a.automatic_duplicates) {
@@ -194,8 +198,7 @@ int run_callpeaks_subcmd(CliArgs& a) {
 }
 
 void validate_library(const CliArgs& a) {
-    if (a.align.paired && a.peak.mark_class == MarkClass::Broad && a.peak.broad_paired_spans && a.peak.shift)
-        throw std::runtime_error("--shift must be zero for paired fragment pileups");
+    validate_shift(a);
     int pipes = 0;
     for (const auto* paths : {&a.se_files, &a.r1_files, &a.r2_files, &a.ctrl_se, &a.ctrl_r1, &a.ctrl_r2})
         pipes += std::count(paths->begin(), paths->end(), "-");
@@ -244,6 +247,10 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
     const bool can_bin = a.filter.duplicate_policy == DuplicatePolicy::Remove;
     auto* dt = resident && a.emit_cgf.empty() && (!needs_spp || can_bin) ? &device_treatment : nullptr;
     auto* dc = resident ? &device_control : nullptr;
+    // Only treatment NRF and PBC are reported. Skip the extra full-library
+    // sort for controls, including after peak refinement.
+    auto control_filter = a.filter;
+    control_filter.complexity = false;
     auto align_filter = [&](bool control, AlignStats& alignment, FilterStats& filter) {
         AlignConfig cfg = a.align;
         if (control) cfg.emit_sam = false;
@@ -252,7 +259,8 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
         if (control) input = open_library(a, true);
         align_fastq_gpu(index, *input, cfg, raw, alignment, nullptr, &device);
         input.reset();
-        dedup_and_filter_gpu(raw, contigs, cfg.paired, a.filter, calling, filter, false, nullptr, &device,
+        dedup_and_filter_gpu(raw, contigs, cfg.paired, control ? control_filter : a.filter,
+                             calling, filter, false, nullptr, &device,
                              control ? dc : dt, a.refine_peaks ? (control ? &original_ctrl : &original) : nullptr);
         alignment.duplicate_fragments = filter.duplicates;
         return calling;
@@ -279,8 +287,8 @@ void process_library(CliArgs& a, Bt2Index& index, std::unique_ptr<FastqPipeline>
                 // A changed placement can change the duplicate winner away from
                 // the initial peak too. Recompute eligibility genome-wide.
                 if (resident_library) resident_library->rows.allocate(0);
-                dedup_and_filter_gpu(pairs.rows, contigs, true, a.filter, calling, filtered, false,
-                                     &pairs.quality, nullptr, resident_library);
+                dedup_and_filter_gpu(pairs.rows, contigs, true, control ? control_filter : a.filter,
+                                     calling, filtered, false, &pairs.quality, nullptr, resident_library);
                 aln.duplicate_fragments = filtered.duplicates;
             }
             pairs = {};
@@ -335,10 +343,12 @@ std::vector<CliArgs> read_manifest(const CliArgs& base) {
         std::istringstream stream(line);
         std::vector<std::string> cols;
         for (std::string col; std::getline(stream, col, '\t'); ) cols.push_back(col == "-" ? "" : col);
-        if (cols[0] == "sample_id") continue;
+        if (cols.size() >= 2 && cols[0] == "sample_id" && cols[1] == "assay") continue;
         try {
             if (cols.size() < 6 || cols.size() > 9 || cols[0].empty() || cols[2].empty())
                 throw std::runtime_error("Expected 6 to 9 tab-separated fields including sample ID and peak type");
+            if (line.find('\0') != std::string::npos)
+                throw std::runtime_error("Unexpected NUL byte");
             cols.resize(9);
             auto a = base;
             a.align.sample_id = cols[0];
@@ -362,7 +372,13 @@ std::vector<CliArgs> read_manifest(const CliArgs& base) {
                 if (!cols[6].empty()) a.ctrl_se = split_csv(cols[6]);
             }
             validate_library(a);
-            a.outdir = cols[8].empty() ? (fs::path(base.outdir) / cols[0]).string() : cols[8];
+            if (cols[8].empty()) {
+                const fs::path sample(cols[0]);
+                if (sample.is_absolute() || sample.lexically_normal() == "." ||
+                    std::find(sample.begin(), sample.end(), "..") != sample.end())
+                    throw std::runtime_error("Use a relative sample ID without '..' or specify the output directory in column 9");
+                a.outdir = (fs::path(base.outdir) / sample).string();
+            } else a.outdir = cols[8];
             if (!outputs.emplace(fs::absolute(a.outdir).lexically_normal().string()).second)
                 throw std::runtime_error("Repeated output directory: " + a.outdir);
             rows.push_back(std::move(a));
@@ -371,9 +387,11 @@ std::vector<CliArgs> read_manifest(const CliArgs& base) {
         }
     }
     if (manifest.bad() || rows.empty()) throw std::runtime_error("Unreadable or empty manifest");
-    if (base.fastp && base.fastp->control_poly_g &&
-        std::none_of(rows.begin(), rows.end(), [](const CliArgs& r) { return !r.ctrl_se.empty() || !r.ctrl_r1.empty(); }))
-        throw std::runtime_error("--control-trim-poly-g requires control FASTQ inputs");
+    if (std::none_of(rows.begin(), rows.end(), [](const CliArgs& r) { return !r.ctrl_se.empty() || !r.ctrl_r1.empty(); })) {
+        if (base.peak.ratio != 1) throw std::runtime_error("--ratio requires a control");
+        if (base.fastp && base.fastp->control_poly_g)
+            throw std::runtime_error("--control-trim-poly-g requires control FASTQ inputs");
+    }
     return rows;
 }
 

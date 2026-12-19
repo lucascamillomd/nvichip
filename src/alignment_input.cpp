@@ -251,6 +251,18 @@ void limit_duplicates(Fragments& fragments, bool paired, uint32_t limit) {
         return std::tuple(f.tid, paired || !reverse ? f.start : f.start + f.span,
                           paired ? f.span + f.extra : int(reverse));
     };
+    // Sorted input needs no index array. If the row 'limit' places back
+    // has the same key, the entire retained suffix already matches.
+    if (std::ranges::is_sorted(fragments, {}, key)) {
+        size_t kept = limit;
+        for (size_t i = limit; i < fragments.size(); ++i) {
+            if (key(fragments[kept - limit]) == key(fragments[i])) continue;
+            if (kept != i) fragments[kept] = fragments[i];
+            ++kept;
+        }
+        fragments.resize(kept);
+        return;
+    }
     std::vector<size_t> order(fragments.size());
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {

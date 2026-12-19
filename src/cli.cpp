@@ -50,6 +50,7 @@ Inputs and outputs
   --control-u <fq,...>      Optional matched control SE FASTQ(.gz)
   --control-1 <fq,...>      Optional matched control PE R1 FASTQ(.gz)
   --control-2 <fq,...>      Optional matched control PE R2 FASTQ(.gz)
+                            Repeat any FASTQ input flag to append files in order.
   -t, --treatment FILE...   Treatment fragments or alignments (callpeak, callpeaks, spp)
   -f, --format FORMAT       AUTO (default), SAM, BAM, BAMPE, BED, BEDPE, CGF. BAMPE uses actual spans.
   -c, --control FILE...     Optional pooled control fragments or alignments
@@ -199,19 +200,21 @@ void validate_fastp(const CliArgs& a) {
     if (!a.fastp) return;
     const auto& f = *a.fastp;
     const auto& in = a.align.input;
+    const std::string mode = f.builtin ? "--trim" : "--fastp";
     if (a.refine_peaks || a.peaks_only || in.phred64 || in.skip || in.upto != UINT64_MAX || in.trim5 || in.trim3)
-        throw std::runtime_error("--fastp requires full Phred+33 input without additional trimming, refinement or --peaks-only");
+        throw std::runtime_error(mode + " requires full Phred+33 input without additional trimming, refinement or --peaks-only");
     const bool mint = !a.assay.empty() && assay_type(a.assay) == AssayType::MintChip;
     if (mint || f.front1 || f.front2) {
         if (!mint || !a.align.paired || !f.front1 || !f.front2 || *f.front1 < 0 || *f.front2 < 0)
-            throw std::runtime_error("Mint-ChIP trimming requires paired reads and both nonnegative --fastp-front1 and --fastp-front2");
+            throw std::runtime_error("Mint-ChIP trimming requires paired reads and nonnegative values for " +
+                                     mode + "-front1 and " + mode + "-front2");
     }
     if (!f.prefix.empty()) {
         if (!f.builtin) throw std::runtime_error("--trim-prefix requires --trim");
         if (a.align.paired) throw std::runtime_error("--trim-prefix requires single-end reads");
     }
     if (!f.adapter2.empty() && (!a.align.paired || f.adapter == "auto" || f.adapter == "none"))
-        throw std::runtime_error("--fastp-adapter2 requires paired reads with an explicit first adapter");
+        throw std::runtime_error(mode + "-adapter2 requires paired reads with an explicit first adapter");
     if (f.builtin) {
         for (const auto* group : {&a.se_files, &a.r1_files, &a.r2_files, &a.ctrl_se, &a.ctrl_r1, &a.ctrl_r2}) {
             for (const auto& path : *group) {
@@ -227,26 +230,27 @@ void validate_fastp(const CliArgs& a) {
         if (f.poly_g.size() > 1 || (f.control_poly_g && f.control_poly_g->size() > 1))
             throw std::runtime_error("--fastp requires a single poly-G mode (auto, on or off)");
     }
-    for (size_t i = 0; i < a.r1_files.size(); ++i)
-        if (fs::equivalent(a.r1_files[i], a.r2_files[i]))
-            throw std::runtime_error("--fastp requires distinct R1 and R2 files");
-    for (size_t i = 0; i < a.ctrl_r1.size(); ++i)
-        if (fs::equivalent(a.ctrl_r1[i], a.ctrl_r2[i]))
-            throw std::runtime_error("--fastp requires distinct R1 and R2 files");
+    auto check_mates = [&](const auto& first, const auto& second) {
+        for (size_t i = 0; i < first.size(); ++i)
+            if (fs::equivalent(first[i], second[i]))
+                throw std::runtime_error(mode + " requires distinct R1 and R2 files");
+    };
+    check_mates(a.r1_files, a.r2_files);
+    check_mates(a.ctrl_r1, a.ctrl_r2);
 
+    auto check_modes = [](std::string option, const char* library, size_t files, size_t modes) {
+        if (modes == 1 || modes == files) return;
+        const auto extra = files > 1 ? " or " + std::to_string(files) + " values" : "";
+        throw std::runtime_error(option + " expects 1 value" + extra + " for " + library +
+                                 ", got " + std::to_string(modes));
+    };
     const size_t n_treat = a.align.paired ? a.r1_files.size() : a.se_files.size();
     const size_t n_ctrl = a.align.paired ? a.ctrl_r1.size() : a.ctrl_se.size();
-    if (f.poly_g.size() != 1 && f.poly_g.size() != n_treat)
-        throw std::runtime_error("--trim-poly-g expects 1 value or " + std::to_string(n_treat) +
-                                 " values for treatment, got " + std::to_string(f.poly_g.size()));
+    check_modes("--trim-poly-g", "treatment", n_treat, f.poly_g.size());
     if (f.control_poly_g) {
-        if (n_ctrl == 0) {
-            if (a.subcmd != "batch")
-                throw std::runtime_error("--control-trim-poly-g requires control FASTQ inputs");
-        } else if (f.control_poly_g->size() != 1 && f.control_poly_g->size() != n_ctrl) {
-            throw std::runtime_error("--control-trim-poly-g expects 1 value or " + std::to_string(n_ctrl) +
-                                     " values for control, got " + std::to_string(f.control_poly_g->size()));
-        }
+        if (n_ctrl) check_modes("--control-trim-poly-g", "control", n_ctrl, f.control_poly_g->size());
+        else if (a.subcmd != "batch")
+            throw std::runtime_error("--control-trim-poly-g requires control FASTQ inputs");
     } else if (n_ctrl > 0 && f.poly_g.size() > 1) {
         throw std::runtime_error("Per-file --trim-poly-g requires --control-trim-poly-g when control FASTQ inputs are provided");
     }
@@ -323,6 +327,9 @@ CliArgs parse_cli(int argc, char** argv) {
             return argv[++i];
         };
         auto integer = [&]() { return number<int32_t>(need(arg.c_str()), arg.c_str()); };
+        auto append_fastq = [&](std::vector<std::string>& files) {
+            for (auto& path : split_csv(need(arg.c_str()))) files.push_back(std::move(path));
+        };
         auto pool = [&](std::vector<std::string>& files) {
             files.push_back(need(arg.c_str()));
             if (files.back().empty() || (files.back().size() > 1 && files.back()[0] == '-'))
@@ -383,12 +390,12 @@ CliArgs parse_cli(int argc, char** argv) {
         else if (arg == "--quiet") a.quiet = true;
         else if (arg == "--profile") a.align.profile = true;
         else if (arg == "--manifest") a.manifest_path = need("--manifest");
-        else if (arg == "-U") a.se_files = split_csv(need("-U"));
-        else if (arg == "-1") a.r1_files = split_csv(need("-1"));
-        else if (arg == "-2") a.r2_files = split_csv(need("-2"));
-        else if (arg == "--control-u") a.ctrl_se = split_csv(need("--control-u"));
-        else if (arg == "--control-1") a.ctrl_r1 = split_csv(need("--control-1"));
-        else if (arg == "--control-2") a.ctrl_r2 = split_csv(need("--control-2"));
+        else if (arg == "-U") append_fastq(a.se_files);
+        else if (arg == "-1") append_fastq(a.r1_files);
+        else if (arg == "-2") append_fastq(a.r2_files);
+        else if (arg == "--control-u") append_fastq(a.ctrl_se);
+        else if (arg == "--control-1") append_fastq(a.ctrl_r1);
+        else if (arg == "--control-2") append_fastq(a.ctrl_r2);
         else if (arg == "-t" || arg == "--treatment") pool(a.treat_files);
         else if (arg == "-c" || arg == "--control") pool(a.control_files);
         else if (arg == "-f" || arg == "--format") {

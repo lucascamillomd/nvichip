@@ -119,7 +119,7 @@ __global__ void filter_classify_kernel(
     } else if (static_cast<int32_t>(mq) < min_mapq) {
         atomicAdd(&counts[2], 1u);
         ok = false;
-    } else if (f.tid < 0 || static_cast<uint32_t>(f.tid) >= n_contigs || !calling_mask[f.tid]) {
+    } else if (static_cast<uint32_t>(f.tid) >= n_contigs || !calling_mask[f.tid]) {
         atomicAdd(&counts[3], 1u);
         ok = false;
     }
@@ -132,13 +132,12 @@ __global__ void filter_classify_kernel(
         bool keep = remove_dups ? !is_dup : true;
         usable_flags[i] = keep ? 1u : 0u;
         if (keep) atomicAdd(&counts[6], 1u);
-
-        // Stable sort retains coordinate order within each span/strand.
-        cplx_keys[i] = (uint32_t(f.span) << 1) | ((f.flags & FRAG_REVERSE) != 0);
     } else {
         usable_flags[i] = 0u;
-        cplx_keys[i] = UINT32_MAX;
     }
+    // Stable sort retains coordinate order within each span/strand.
+    if (cplx_keys)
+        cplx_keys[i] = ok ? (uint32_t(f.span) << 1) | ((f.flags & FRAG_REVERSE) != 0) : UINT32_MAX;
 }
 
 // Compute distinct, once, twice from sorted complexity keys
@@ -241,7 +240,8 @@ void dedup_and_filter_gpu(
 
     // Allocate reusable CUB temp storage (sized for largest op: 64-bit SortPairs)
     size_t temp_bytes = 0, tmp1 = 0, tmp2 = 0, tmp3 = 0;
-    cuda_check(cub::DeviceRadixSort::SortPairs(nullptr, tmp1, d_idx_in.get(), d_idx_out.get(), d_key_out.get(), d_key_in.get(), n), "size complexity sort");
+    if (cfg.complexity)
+        cuda_check(cub::DeviceRadixSort::SortPairs(nullptr, tmp1, d_idx_in.get(), d_idx_out.get(), d_key_out.get(), d_key_in.get(), n), "size complexity sort");
     cuda_check(cub::DeviceRadixSort::SortPairs(nullptr, tmp2, d_key_in.get(), d_key_out.get(), d_idx_in.get(), d_idx_out.get(), n), "size pair sort");
     cuda_check(cub::DeviceSelect::Flagged(nullptr, tmp3, d_frags.get(), d_usable.get(), d_frags_sorted.get(), d_counts.get(), n), "size select");
     temp_bytes = std::max({tmp1, tmp2, tmp3, size_t(1024)});
@@ -285,7 +285,7 @@ void dedup_and_filter_gpu(
     filter_classify_kernel<<<grid, TPB>>>(
         d_frags_sorted, d_mask, n_contigs, n,
         cfg.min_mapq, req_both, remove_dups,
-        d_usable, d_idx_in, d_counts
+        d_usable, cfg.complexity ? d_idx_in.get() : nullptr, d_counts
     );
 
     uint32_t h_counts[16] = {0};

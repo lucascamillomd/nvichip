@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -85,7 +86,7 @@ int test_dedup_and_filter() {
 
     std::vector<AlignedFragment> calling;
     FilterStats fstats{};
-    dedup_and_filter_gpu(frags, contigs, false, fcfg, calling, fstats);
+    dedup_and_filter_gpu(frags, contigs, false, fcfg, calling, fstats, false);
 
     CHECK(fstats.examined == 5, "examined == 5");
     CHECK(fstats.excl_low_mapq == 1, "low_mapq == 1");
@@ -99,6 +100,20 @@ int test_dedup_and_filter() {
         if (f.start == 1000) found_best = (f.score == -2);
     }
     CHECK(found_best, "markdup kept highest-scoring representative");
+
+    // Controls and --peaks-only skip complexity metrics but must select the
+    // same fragments in the same order, including the duplicate winner.
+    auto control_config = fcfg;
+    control_config.complexity = false;
+    std::vector<AlignedFragment> control;
+    FilterStats control_stats{};
+    dedup_and_filter_gpu(frags, contigs, false, control_config, control, control_stats, false);
+    CHECK(control.size() == calling.size() &&
+          !std::memcmp(control.data(), calling.data(), calling.size() * sizeof(AlignedFragment)),
+          "disabling complexity changed filtered rows");
+    CHECK(control_stats.qualified == fstats.qualified && control_stats.duplicates == fstats.duplicates &&
+          control_stats.selected == fstats.selected && !control_stats.distinct_locations &&
+          fstats.distinct_locations == 2, "control filter counts");
 
     // When base qualities are available, the best quality sum wins even
     // if the corresponding alignment has a lower alignment score.

@@ -12,6 +12,7 @@ import tempfile
 from align_regression import build_index, rc
 
 
+FASTP_VERSION = "1.3.6"
 ADAPTERS = ("AGATCGGAAGAGCACACGTCTGAACTCCAGTCA", "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT")
 
 
@@ -70,7 +71,7 @@ def check_reads(work, mode, paired):
 def check_native_report(original, native, singles, paired, is_file_entry=False):
     if not is_file_entry:
         assert native["trimmer"] == "nvichip"
-        assert native["fastp_compat_version"] == "1.3.6"
+        assert native["fastp_compat_version"] == FASTP_VERSION
         assert native["summary"]["fastp_version"].startswith("nvichip-")
     assert native["summary"]["sequencing"] == original["summary"]["sequencing"]
     for stage in ("before_filtering", "after_filtering"):
@@ -386,7 +387,7 @@ def check(work, binary, fastp, test_external=True, test_native=True):
         assert result.returncode == 1 and not (work / "bad/metrics.json").exists(), result.stderr
     # Simulate a version mismatch, lost raw reads, and incorrect output totals.
     stub.write_text('#!/bin/sh\nwhile [ "$1" != --json ]; do shift; done\ncat fake.json > "$2"\n')
-    for field, value, error in (("fastp_version", "0.0.0", "requires fastp 1.3.6"),
+    for field, value, error in (("fastp_version", "0.0.0", f"requires fastp {FASTP_VERSION}"),
                                 ("before_filtering", {"total_reads": 0, "total_bases": 0}, "before_filtering"),
                                 ("after_filtering", single["summary"]["after_filtering"], "after_filtering")):
         (work / "fake.json").write_text(json.dumps({"summary": {**single["summary"], field: value}}))
@@ -407,8 +408,18 @@ if __name__ == "__main__":
     parser.add_argument("--fastp", default="fastp")
     parser.add_argument("--mode", choices=("both", "native", "external"), default="both")
     args = parser.parse_args()
+    fastp = str(Path(shutil.which(args.fastp) or args.fastp).resolve())
+    try:
+        probe = subprocess.run([fastp, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        parser.error(f"Cannot run {args.fastp} --version ({exc})")
+    if probe.returncode or f"fastp {FASTP_VERSION}" not in probe.stdout.splitlines():
+        parser.error(f"Expected fastp {FASTP_VERSION}, got {probe.stdout.strip()!r} from {fastp}")
+    if not shutil.which("bowtie2-build"):
+        parser.error("bowtie2-build is required on PATH")
     with tempfile.TemporaryDirectory(prefix="nvichip-fastp-") as folder:
-        check(Path(folder), args.binary.resolve(), str(Path(shutil.which(args.fastp) or args.fastp).resolve()),
+        check(Path(folder), args.binary.resolve(), fastp,
               test_external=args.mode in ("both", "external"),
               test_native=args.mode in ("both", "native"))
-    print("[PASS] fastp streaming, native trimming, reports, alignment, peaks and QC")
+    print(f"[PASS] fastp {FASTP_VERSION} comparison (--mode {args.mode}), reports, alignment, peaks and QC")

@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unordered_map>
+#include <unistd.h>
+#include <utility>
 
 namespace nvichip {
 namespace fs = std::filesystem;
@@ -44,10 +46,19 @@ namespace {
 
 // stat follows symlinks and identifies hard links. For a new file, resolve
 // existing parent directories so aliases such as "out" and "./out" agree.
-std::string file_key(const fs::path& path) {
+std::string file_key(const fs::path& path, int stream_fd = -1) {
     struct stat st{};
-    if (::stat(path.c_str(), &st) == 0)
+    auto inode = [&] {
         return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
+    };
+    if (path == "-" && stream_fd >= 0) {
+        // Redirected regular files can alias named inputs and outputs. A
+        // shared terminal or pipe does not indicate a file overwrite.
+        if (::fstat(stream_fd, &st) != 0)
+            throw std::system_error(errno, std::generic_category(), "Cannot inspect redirected stream");
+        return S_ISREG(st.st_mode) ? inode() : std::string{};
+    }
+    if (::stat(path.c_str(), &st) == 0) return inode();
     if (errno != ENOENT && errno != ENOTDIR)
         throw std::system_error(errno, std::generic_category(), path.string());
     // weakly_canonical stops at a dangling symlink. A writer would instead
@@ -55,7 +66,11 @@ std::string file_key(const fs::path& path) {
     fs::path target = fs::absolute(path);
     while (fs::is_symlink(target))
         target = target.parent_path() / fs::read_symlink(target);
-    return fs::weakly_canonical(target).string();
+    const auto resolved = fs::weakly_canonical(target);
+    // A missing component followed by ".." can resolve to an existing file
+    // once the output directory is created. Check hard links there too.
+    if (resolved != target && ::stat(resolved.c_str(), &st) == 0) return inode();
+    return resolved.string();
 }
 
 } // namespace
@@ -64,14 +79,17 @@ void check_output_paths(std::span<const CliArgs> libraries) {
     // Register every input first. The first batch row must not truncate an
     // alignment, mask or FASTQ that a later row still needs.
     std::unordered_map<std::string, std::string> used;
-    auto input = [&](const std::string& path, const char* kind) {
-        if (!path.empty() && path != "-") used.try_emplace(file_key(path), kind);
+    auto input = [&](const std::string& path, const char* kind, int stream_fd = -1) {
+        if (path.empty()) return;
+        auto key = file_key(path, stream_fd);
+        if (!key.empty()) used.try_emplace(std::move(key), kind);
     };
     for (const auto& a : libraries) {
         for (const auto* files : {&a.se_files, &a.r1_files, &a.r2_files, &a.ctrl_se, &a.ctrl_r1, &a.ctrl_r2})
-            for (const auto& path : *files) input(path, "an input FASTQ");
+            for (const auto& path : *files) input(path, "an input FASTQ", STDIN_FILENO);
         for (const auto* files : {&a.treat_files, &a.control_files})
-            for (const auto& path : *files) input(path, "a treatment or control file");
+            for (const auto& path : *files)
+                input(path, "a treatment or control file", a.format == "CGF" ? -1 : STDIN_FILENO);
     }
     if (libraries.empty()) return;
     const auto& base = libraries.front();
@@ -84,9 +102,11 @@ void check_output_paths(std::span<const CliArgs> libraries) {
             input(base.index_prefix + suffix, "the Bowtie2 index");
     }
 
-    auto output = [&](const fs::path& path, const char* kind) {
+    auto output = [&](const fs::path& path, const char* kind, int stream_fd = -1) {
         if (path.empty()) return;
-        const auto [it, inserted] = used.try_emplace(file_key(path), kind);
+        auto key = file_key(path, stream_fd);
+        if (key.empty()) return;
+        const auto [it, inserted] = used.try_emplace(std::move(key), kind);
         if (!inserted)
             throw std::runtime_error("Output would overwrite " + it->second + ": " + path.string() +
                                      ". Choose different output paths");
@@ -102,7 +122,7 @@ void check_output_paths(std::span<const CliArgs> libraries) {
         }
         for (const auto& path : {reports.peaks, reports.masked, reports.counts, reports.summits, reports.metrics})
             output(path, "a pipeline output");
-        if (a.align.emit_sam && a.align.sam_path != "-") output(a.align.sam_path, "an alignment export");
+        if (a.align.emit_sam) output(a.align.sam_path, "an alignment export", STDOUT_FILENO);
         output(a.emit_cgf, "a fragment export");
     }
 }

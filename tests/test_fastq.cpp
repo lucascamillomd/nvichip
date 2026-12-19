@@ -175,6 +175,7 @@ void test_bulk_records_and_options(const Inputs& in) {
                 record("kept", "ACGT", "@Ah@") + record("later", "ACGT", "!!!!");
     auto f = in.write("phred64", text);
     FastqPipeline input(cfg, {f}, {f});
+    check(input.capacity() == 1, "skipped pairs must not inflate GPU batch capacity");
     double t = 0;
     const auto* batch = input.next(t);
     check(batch && batch->first.count == 1 && batch->second.count == 1, "skip/upto pair count");
@@ -185,6 +186,12 @@ void test_bulk_records_and_options(const Inputs& in) {
               "ignore-quals must preserve duplicate ranking");
     }
     check(!input.next(t), "read beyond --upto");
+    AlignConfig limited;
+    limited.input.upto = 3;
+    FastqPipeline single(limited, {f});
+    const auto* reads = single.next(t);
+    check(single.capacity() == 3 && reads && reads->first.count == 3 && !single.next(t),
+          "single-end batch capacity must respect --upto");
     expect_error([&] { FastqReader({f}, 6, 2, false, 1, cfg.input).next_batch(a, 4); }, "quality");
     cfg.input.trim3 = 3;
     expect_error([&] { FastqReader({f}, 6, 2, false, 1, cfg.input).next_batch(a, 1); }, "entire read");
@@ -1024,9 +1031,25 @@ void test_native_trim_streaming_and_reports(const Inputs& in) {
         return in.write(name, data.substr(split), "ab0");
     };
 
+    const string line = record("r", string(60, 'C') + string(40, 'A'), string(100, 'I'));
+
+    // Check the optional gzip header CRC for both whole-file and multi-member decoding.
+    std::ifstream gz(in.write("header.gz", line, "wb"), std::ios::binary);
+    string member((std::istreambuf_iterator<char>(gz)), {});
+    check(member.size() >= 18 && member[3] == 0, "expected a simple gzip header");
+    member[3] |= 0x02; // FHCRC
+    const auto crc = crc32(0, reinterpret_cast<const Bytef*>(member.data()), 10);
+    member.insert(10, {static_cast<char>(crc), static_cast<char>(crc >> 8)});
+    string corrupt = member;
+    corrupt[10] ^= 1;
+    for (const auto& prefix : {string{}, member}) {
+        check(count(in.write("valid.gz", prefix + member)) == (prefix.empty() ? 1u : 2u),
+              "valid gzip header CRC rejected");
+        expect_error([&] { count(in.write("corrupt.gz", prefix + corrupt)); }, "header crc mismatch");
+    }
+
     // The unterminated last record straddles the end of the first 16 MiB buffer, whether or not
     // the tiny first member was decoded on its own.
-    const string line = record("r", string(60, 'C') + string(40, 'A'), string(100, 'I'));
     const size_t full = (16ULL << 20) / line.size();
     string data;
     for (size_t i = 0; i < full; ++i) data += line;
