@@ -25,6 +25,9 @@ namespace {
 
 constexpr size_t MAX_READ_LEN = 512;
 constexpr size_t IO_BUF_SIZE = 4 * 1024 * 1024;
+constexpr size_t MAX_IO_BUF_SIZE = 32 * 1024 * 1024;
+constexpr size_t MIN_BULK_BYTES = 1024 * 1024;
+constexpr uint32_t MIN_BULK_READS = 4096;
 constexpr uint8_t INVALID_BASE = 255;
 
 // gzread silently skips trailing bytes after a completed gzip stream. Decode
@@ -55,6 +58,21 @@ inline bool take_line(const char*& pos, const char* end, std::string_view& line)
     if (line.ends_with('\r')) line.remove_suffix(1);
     pos = nl + 1;
     return true;
+}
+
+// Append the offset of every newline in [begin, end), relative to base.
+void find_newlines(const char* base, size_t begin, size_t end, FastVec<uint32_t>& found) {
+    found.clear();
+    size_t i = begin;
+#ifdef __AVX2__
+    const auto newline = _mm256_set1_epi8('\n');
+    for (; i + 32 <= end; i += 32) {
+        const auto block = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + i));
+        auto hits = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(block, newline)));
+        for (; hits; hits &= hits - 1) found.push_back(uint32_t(i) + __builtin_ctz(hits));
+    }
+#endif
+    for (; i < end; ++i) if (base[i] == '\n') found.push_back(uint32_t(i));
 }
 
 inline std::string_view read_name(std::string_view header) {
@@ -123,23 +141,29 @@ struct FastqReader::Impl {
     uint64_t replay_position = 0;
     bool keep_raw;
     ReadOptions options;
-    std::vector<ReadBatch> decoded;
+    // Workspace for bulk_records. Each piece covers a slice of the buffer.
+    std::vector<FastVec<uint32_t>> piece_lines;
+    std::vector<std::string> piece_names;
+    FastVec<uint32_t> lines;
     uint8_t base_lut[256];
     uint8_t pen_lut[256];
     std::unique_ptr<FILE, decltype(&std::fclose)> file{nullptr, std::fclose};
     std::unique_ptr<GzipInput> gzip;
     std::unique_ptr<GzipBlocks> blocks;
     int threads;
-    std::vector<char> buf;
+    size_t buf_size;
+    FastVec<char> buf;
     size_t buf_pos = 0;
     size_t buf_end = 0;
+    bool try_bulk = false; // new input since bulk parsing last failed
 
     // Compare the two streams byte for byte without allocating a string per read.
     int mate = 0;
     std::string pair_names;
 
     Impl(const std::vector<std::string>& p, int32_t mp_max, int32_t mp_min, bool raw, int nthreads, ReadOptions opts)
-        : paths(p), keep_raw(raw), options(opts), threads(nthreads), buf(IO_BUF_SIZE + 1) {
+        : paths(p), keep_raw(raw), options(opts), threads(nthreads),
+          buf_size(std::min(MAX_IO_BUF_SIZE, IO_BUF_SIZE * std::max(1, nthreads))), buf(buf_size + 1) {
         std::fill_n(base_lut, 256, INVALID_BASE);
         for (unsigned char c : std::string_view("ACGTURYSWKMBDHVNacgturyswkmbdhvn.")) base_lut[c] = 4;
         base_lut['A'] = base_lut['a'] = 0;
@@ -232,14 +256,15 @@ struct FastqReader::Impl {
 
     void refill() {
         const size_t tail = buf_end - buf_pos;
-        if (tail == IO_BUF_SIZE) fail("record exceeds the FASTQ input buffer");
+        if (tail == buf_size) fail("record exceeds the FASTQ input buffer");
         if (tail) std::memmove(buf.data(), buf.data() + buf_pos, tail);
         buf_pos = 0;
         buf_end = tail;
 
-        const size_t got = read_chunk(buf.data() + tail, IO_BUF_SIZE - tail);
+        const size_t got = read_chunk(buf.data() + tail, buf_size - tail);
         if (got > 0) {
             buf_end += got;
+            try_bulk = threads > 1;
         } else if (tail) {
             if (buf[tail - 1] == '\n') fail("truncated record");
             // Accept a missing final newline, but never join lines across files.
@@ -264,7 +289,8 @@ struct FastqReader::Impl {
         return false;
     }
 
-    void append(ReadBatch& batch, Record r) {
+    // Validate the record structure and apply fixed trimming.
+    void prepare(Record& r) const {
         if (r.header.size() < 2 || r.header[0] != '@' || static_cast<unsigned char>(r.header[1]) <= ' ')
             fail("expected @ followed by a read name");
         if (!r.separator.starts_with('+')) fail("expected + separator");
@@ -275,119 +301,180 @@ struct FastqReader::Impl {
             r.seq = r.seq.substr(options.trim5, r.seq.size() - trim);
             r.qual = r.qual.substr(options.trim5, r.qual.size() - trim);
         }
+        if (r.seq.empty()) fail("empty sequence");
+        if (r.seq.size() > MAX_READ_LEN) fail("read exceeds " + std::to_string(MAX_READ_LEN) + " bases");
+    }
+
+    // Returns the sum of qualities at or above Phred 15.
+    uint16_t encode(const Record& r, uint8_t* bases, uint8_t* penalties) const {
         const size_t len = r.seq.size();
-        if (!len) fail("empty sequence");
-        if (len > MAX_READ_LEN) fail("read exceeds " + std::to_string(MAX_READ_LEN) + " bases");
-
-        const size_t off = batch.seq.size();
-        if (off + len > std::numeric_limits<uint32_t>::max())
-            fail("FASTQ batch exceeds 32-bit offsets, reduce --batch-size");
-        batch.offsets.push_back(static_cast<uint32_t>(off));
-        batch.lengths.push_back(static_cast<uint16_t>(len));
-        batch.seq.resize(off + len);
-        batch.pen.resize(off + len);
-
         uint16_t quality_sum = 0;
-        uint8_t* bases = batch.seq.data() + off;
-        uint8_t* penalties = batch.pen.data() + off;
 #ifdef __AVX2__
         if (len >= 32 && !options.phred64) {
             if (!encode_avx2(r, bases, penalties, base_lut, pen_lut, quality_sum))
                 fail("invalid nucleotide or Phred+33 quality");
-        } else
-#endif
-        {
-            const int offset = options.phred64 ? 64 : 33;
-            for (size_t i = 0; i < len; ++i) {
-                const auto b = base_lut[static_cast<unsigned char>(r.seq[i])];
-                const auto q = static_cast<unsigned char>(r.qual[i]);
-                if (b == INVALID_BASE || q < offset || q > 126)
-                    fail("invalid nucleotide or quality encoding");
-                bases[i] = b;
-                penalties[i] = pen_lut[q];
-                if (q >= offset + 15) quality_sum += q - offset;
-            }
+            return quality_sum;
         }
+#endif
+        const int offset = options.phred64 ? 64 : 33;
+        for (size_t i = 0; i < len; ++i) {
+            const auto b = base_lut[static_cast<unsigned char>(r.seq[i])];
+            const auto q = static_cast<unsigned char>(r.qual[i]);
+            if (b == INVALID_BASE || q < offset || q > 126)
+                fail("invalid nucleotide or quality encoding");
+            bases[i] = b;
+            penalties[i] = pen_lut[q];
+            if (q >= offset + 15) quality_sum += q - offset;
+        }
+        return quality_sum;
+    }
 
-        batch.quality_sums.push_back(quality_sum);
+    // Check mate labels and record the shared part of a paired read name.
+    std::string_view checked_name(const Record& r, std::string& mate_names) const {
+        auto name = read_name(r.header);
+        if (!mate) return name;
+        if (options.check_mate_tags) {
+            const auto tag = r.header.substr(1 + name.size());
+            if (tag.size() >= 5 && tag[0] == ' ' && (tag[1] == '1' || tag[1] == '2') &&
+                tag[2] == ':' && (tag[3] == 'Y' || tag[3] == 'N') && tag[4] == ':' &&
+                tag[1] != '0' + mate) fail("wrong Illumina mate field");
+        }
+        if (name.ends_with("/1") || name.ends_with("/2")) {
+            if (name.back() != '0' + mate) fail("wrong mate suffix on paired-end read");
+            name.remove_suffix(2);
+        }
+        if (name.empty()) fail("empty paired-end read name");
+        mate_names.append(name);
+        mate_names.push_back('\n');
+        return name;
+    }
+
+    void copy_raw(ReadBatch& batch, size_t i, std::string_view name, const Record& r) const {
+        batch.names[i] = name;
+        batch.raw_seqs[i] = r.seq;
+        batch.raw_quals[i] = r.qual;
+        if (options.phred64) for (char& c : batch.raw_quals[i]) c -= 31;
+    }
+
+    void resize(ReadBatch& batch, size_t reads, size_t bases) const {
+        batch.offsets.resize(reads);
+        batch.lengths.resize(reads);
+        batch.quality_sums.resize(reads);
+        batch.seq.resize(bases);
+        batch.pen.resize(bases);
+        if (keep_raw) {
+            batch.names.resize(reads);
+            batch.raw_seqs.resize(reads);
+            batch.raw_quals.resize(reads);
+        }
+    }
+
+    void append(ReadBatch& batch, Record r) {
+        prepare(r);
+        const size_t i = batch.count, off = batch.seq.size(), len = r.seq.size();
+        if (off + len > std::numeric_limits<uint32_t>::max())
+            fail("FASTQ batch exceeds 32-bit offsets, reduce --batch-size");
+        resize(batch, i + 1, off + len);
+        batch.offsets[i] = static_cast<uint32_t>(off);
+        batch.lengths[i] = static_cast<uint16_t>(len);
+        batch.quality_sums[i] = encode(r, batch.seq.data() + off, batch.pen.data() + off);
         if (keep_raw || mate) {
-            auto name = read_name(r.header);
-            if (mate) {
-                if (options.check_mate_tags) {
-                    const auto tag = r.header.substr(1 + name.size());
-                    if (tag.size() >= 5 && tag[0] == ' ' && (tag[1] == '1' || tag[1] == '2') &&
-                        tag[2] == ':' && (tag[3] == 'Y' || tag[3] == 'N') && tag[4] == ':' &&
-                        tag[1] != '0' + mate) fail("wrong Illumina mate field");
-                }
-                if (name.ends_with("/1") || name.ends_with("/2")) {
-                    if (name.back() != '0' + mate) fail("wrong mate suffix on paired-end read");
-                    name.remove_suffix(2);
-                }
-                if (name.empty()) fail("empty paired-end read name");
-                pair_names.append(name);
-                pair_names.push_back('\n');
-            }
-            if (keep_raw) {
-                batch.names.emplace_back(name);
-                batch.raw_seqs.emplace_back(r.seq);
-                batch.raw_quals.emplace_back(r.qual);
-                if (options.phred64) for (char& c : batch.raw_quals.back()) c -= 31;
-            }
+            const auto name = checked_name(r, pair_names);
+            if (keep_raw) copy_raw(batch, i, name, r);
         }
         ++batch.count;
     }
 
-    // fastp usually finishes every gzip member on a record boundary. Parse
-    // disjoint member groups against immutable input, then concatenate in file
-    // order. Any split record or error falls back to the same serial parser
-    // with the original file offset, record number and batch limit.
-    bool parallel_records(ReadBatch& batch, uint32_t limit) {
-        if (!blocks || mate || keep_raw || buf_pos || !buf_end || blocks->members() < 2 ||
-            blocks->boundary(blocks->members()) != buf_end || limit - batch.count < 4096)
-            return false;
-        const int n = std::min<size_t>(threads, blocks->members());
-        decoded.resize(n);
+    // Parse the complete records in the buffer in parallel. Newline positions
+    // give the record boundaries, so compressed members need not align with
+    // records. On any error, leave the batch and input position unchanged for
+    // the serial parser, which reports the exact record.
+    bool bulk_records(ReadBatch& batch, uint32_t limit) {
+        const size_t avail = buf_end - buf_pos;
+        if (!try_bulk || limit - batch.count < MIN_BULK_READS || avail < MIN_BULK_BYTES) return false;
+        // Small pieces balance the load across unequal cores.
+        const int pieces = std::min<size_t>(4 * threads, avail / (MIN_BULK_BYTES / 8));
+        const int workers = std::min(threads, pieces);
+        const char* base = buf.data();
+        piece_lines.resize(pieces);
+        piece_names.resize(pieces);
         int failed = 0;
-        #pragma omp parallel for num_threads(n) schedule(static) reduction(|:failed)
-        for (int i = 0; i < n; ++i) {
-            auto& part = decoded[i];
-            part.clear();
-            auto edge = [&](int j) { return buf.data() + blocks->boundary(j * blocks->members() / n); };
-            const char* pos = edge(i);
-            const char* end = edge(i + 1);
+        #pragma omp parallel for num_threads(workers) schedule(dynamic) reduction(|:failed)
+        for (int p = 0; p < pieces; ++p) {
             try {
-                Record r;
-                while (pos != end) {
-                    if (!take_line(pos, end, r.header) || !take_line(pos, end, r.seq) ||
-                        !take_line(pos, end, r.separator) || !take_line(pos, end, r.qual)) {
-                        failed = 1;
-                        break;
+                find_newlines(base, buf_pos + avail * p / pieces, buf_pos + avail * (p + 1) / pieces, piece_lines[p]);
+            } catch (...) { failed = 1; }
+        }
+        size_t total = 0;
+        for (const auto& found : piece_lines) total += found.size();
+        const size_t count = std::min<size_t>(total / 4, limit - batch.count);
+        try_bulk = false;
+        if (failed || count < size_t(pieces)) return false;
+        lines.clear();
+        for (const auto& found : piece_lines) lines.insert(lines.end(), found.begin(), found.end());
+
+        auto line = [&](size_t i) {
+            const size_t begin = i ? lines[i - 1] + 1 : buf_pos;
+            std::string_view text(base + begin, lines[i] - begin);
+            if (text.ends_with('\r')) text.remove_suffix(1);
+            return text;
+        };
+        auto record = [&](size_t i) {
+            Record r{line(4 * i), line(4 * i + 1), line(4 * i + 2), line(4 * i + 3)};
+            prepare(r);
+            return r;
+        };
+        std::vector<size_t> bases(pieces + 1);
+        #pragma omp parallel for num_threads(workers) schedule(dynamic) reduction(|:failed)
+        for (int p = 0; p < pieces; ++p) {
+            try {
+                size_t sum = 0;
+                for (size_t i = count * p / pieces; i < count * (p + 1) / pieces; ++i) sum += record(i).seq.size();
+                bases[p + 1] = sum;
+            } catch (...) { failed = 1; }
+        }
+        const size_t old_reads = batch.count, old_bases = batch.seq.size();
+        bases[0] = old_bases;
+        for (int p = 0; p < pieces; ++p) bases[p + 1] += bases[p];
+        if (failed || bases[pieces] > std::numeric_limits<uint32_t>::max()) return false;
+
+        // Size the arrays for the whole batch at the first chunk's mean length,
+        // rather than copying them each time they outgrow their capacity.
+        if (bases[pieces] > batch.seq.capacity()) {
+            const size_t expected = (bases[pieces] / (old_reads + count) + 1) * limit;
+            batch.seq.reserve(std::max(expected, bases[pieces]));
+            batch.pen.reserve(std::max(expected, bases[pieces]));
+        }
+        resize(batch, old_reads + count, bases[pieces]);
+        #pragma omp parallel for num_threads(workers) schedule(dynamic) reduction(|:failed)
+        for (int p = 0; p < pieces; ++p) {
+            try {
+                auto& names = piece_names[p];
+                names.clear();
+                size_t off = bases[p];
+                for (size_t i = count * p / pieces; i < count * (p + 1) / pieces; ++i) {
+                    const Record r = record(i);
+                    const size_t dest = old_reads + i;
+                    batch.offsets[dest] = static_cast<uint32_t>(off);
+                    batch.lengths[dest] = static_cast<uint16_t>(r.seq.size());
+                    batch.quality_sums[dest] = encode(r, batch.seq.data() + off, batch.pen.data() + off);
+                    if (keep_raw || mate) {
+                        const auto name = checked_name(r, names);
+                        if (keep_raw) copy_raw(batch, dest, name, r);
                     }
-                    append(part, r);
+                    off += r.seq.size();
                 }
             } catch (...) { failed = 1; }
         }
-        if (failed) return false;
-
-        size_t count = batch.count, bytes = batch.seq.size();
-        for (auto& part : decoded) {
-            count += part.count;
-            bytes += part.seq.size();
+        if (failed) {
+            resize(batch, old_reads, old_bases);
+            return false;
         }
-        if (count > limit || bytes > UINT32_MAX) return false;
-        for (auto& part : decoded) {
-            const auto off = uint32_t(batch.seq.size());
-            for (auto& offset : part.offsets) offset += off;
-            auto copy = [](auto& out, const auto& in) { out.insert(out.end(), in.begin(), in.end()); };
-            copy(batch.offsets, part.offsets);
-            copy(batch.lengths, part.lengths);
-            copy(batch.quality_sums, part.quality_sums);
-            copy(batch.seq, part.seq);
-            copy(batch.pen, part.pen);
-        }
-        record_no += count - batch.count;
-        batch.count = count;
-        buf_pos = buf_end;
+        if (mate) for (const auto& names : piece_names) pair_names += names;
+        batch.count += count;
+        record_no += count;
+        buf_pos = lines[4 * count - 1] + 1;
+        try_bulk = true;
         return true;
     }
 };
@@ -433,10 +520,7 @@ uint32_t FastqReader::next_batch(ReadBatch& batch, uint32_t max_reads) {
     impl_->pair_names.clear();
     Record r;
     while (batch.count < max_reads && impl_->file) {
-        if (impl_->buf_pos == impl_->buf_end) {
-            impl_->refill();
-            if (impl_->parallel_records(batch, max_reads)) continue;
-        }
+        if (impl_->bulk_records(batch, max_reads)) continue;
         if (!impl_->next_record(r)) break;
         impl_->append(batch, r);
         ++impl_->record_no;
@@ -652,5 +736,6 @@ FastqPipeline::~FastqPipeline() = default;
 const FastqPipeline::Batch* FastqPipeline::next(double& io_seconds) { return impl_->next(io_seconds); }
 uint32_t FastqPipeline::capacity() const { return impl_->capacity; }
 bool FastqPipeline::paired() const { return impl_->paired; }
+bool FastqPipeline::prefetches() const { return impl_->worker.joinable(); }
 
 } // namespace nvichip

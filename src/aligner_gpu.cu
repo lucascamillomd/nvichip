@@ -9,8 +9,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
+#include <semaphore>
 #include <stdexcept>
+#include <thread>
 
 namespace nvichip {
 
@@ -24,19 +27,54 @@ constexpr int32_t BAND_WIDTH           = 2 * BAND_HALF + 1; // 25
 constexpr int32_t MAX_RESCUE_PER_PAIR  = 20;
 constexpr int16_t SCORE_NEG_INF        = -30000;
 
+// 32 bases as bit planes. Bit i of cost[j] is bit j of the penalty for not
+// matching base i. Costs are zero past the end of the read.
+constexpr int COST_BITS = 5;
+struct alignas(16) BaseBlock {
+    uint32_t lo, hi, ambiguous;
+    uint32_t cost[COST_BITS];
+};
+constexpr int MAX_BLOCK_COST = (1 << COST_BITS) - 1;
+
+// Optional synchronized profiling is kept off the normal execution path.
+struct StageTimer {
+    using Clock = std::chrono::steady_clock;
+    bool enabled;
+    Clock::time_point previous{};
+    double seconds[6]{};
+    void start() {
+        if (enabled) previous = Clock::now();
+    }
+    void finish(unsigned slot) {
+        if (!enabled) return;
+        cuda_check(cudaDeviceSynchronize(), "profile stage");
+        auto now = Clock::now();
+        seconds[slot] += std::chrono::duration<double>(now - previous).count();
+        previous = now;
+    }
+    ~StageTimer() {
+        if (enabled) std::fprintf(stderr,
+            "[nvichip profile] upload=%.3f exact=%.3f seeds=%.3f enumerate=%.3f scoring=%.3f rescue/select=%.3f seconds\n",
+            seconds[0], seconds[1], seconds[2], seconds[5], seconds[3], seconds[4]);
+    }
+};
+
 // One set of device arrays per input mate, reused for all batches.
 struct DeviceReads {
     static constexpr size_t STAGING_WINDOW = 8 << 20;
-    size_t capacity;
+    size_t max_reads, capacity;
     DeviceBuffer<uint32_t> offsets;
     DeviceBuffer<uint16_t> lengths;
     DeviceBuffer<uint8_t> seq, pen;
+    DeviceBuffer<uint16_t> quality_sums;
+    cudaStream_t stream;
     uint8_t* staging = nullptr;
     bool staging_attempted = false;
     cudaEvent_t done[2]{};
 
-    explicit DeviceReads(size_t batch_size)
-        : capacity(batch_size * 160), offsets(batch_size), lengths(batch_size), seq(capacity), pen(capacity) {}
+    explicit DeviceReads(size_t batch_size, bool qualities = false, cudaStream_t uploads = nullptr)
+        : max_reads(batch_size), capacity(batch_size * 160), offsets(batch_size), lengths(batch_size), seq(capacity), pen(capacity),
+          quality_sums(qualities ? batch_size : 0), stream(uploads) {}
 
     void prepare_staging() {
         staging_attempted = true;
@@ -64,7 +102,7 @@ struct DeviceReads {
         constexpr size_t threshold = 256 << 10;
         if (bytes >= threshold && !staging_attempted) prepare_staging();
         if (!staging || bytes < threshold) {
-            cuda_check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), label);
+            cuda_check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), label);
             return;
         }
         for (size_t off = 0, i = 0; off < bytes; off += STAGING_WINDOW, i ^= 1) {
@@ -72,8 +110,8 @@ struct DeviceReads {
             uint8_t* buf = staging + i * STAGING_WINDOW;
             cuda_check(cudaEventSynchronize(done[i]), label);
             std::memcpy(buf, static_cast<const uint8_t*>(src) + off, n);
-            cuda_check(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + off, buf, n, cudaMemcpyHostToDevice), label);
-            cuda_check(cudaEventRecord(done[i]), label);
+            cuda_check(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + off, buf, n, cudaMemcpyHostToDevice, stream), label);
+            cuda_check(cudaEventRecord(done[i], stream), label);
         }
     }
 
@@ -89,7 +127,157 @@ struct DeviceReads {
             upload_bytes(seq, batch.seq.data(), batch.seq.size(), "H2D seq");
             upload_bytes(pen, batch.pen.data(), batch.pen.size(), "H2D pen");
         }
+        if (quality_sums) upload_bytes(quality_sums, batch.quality_sums.data(), batch.count * sizeof(uint16_t), "H2D qualities");
     }
+};
+
+// Wait for the default stream without blocking inside the CUDA runtime, which
+// would stall calls from the upload thread until the kernels finish.
+class StreamWaiter {
+    uint32_t* value = nullptr;
+    cudaEvent_t event = nullptr;
+
+public:
+    StreamWaiter() {
+        cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "stream event");
+        const auto rc = cudaMallocHost(&value, sizeof(*value));
+        if (rc != cudaSuccess) {
+            cudaEventDestroy(event);
+            cuda_check(rc, "allocate count buffer");
+        }
+    }
+    StreamWaiter(const StreamWaiter&) = delete;
+    StreamWaiter& operator=(const StreamWaiter&) = delete;
+    ~StreamWaiter() {
+        cudaEventDestroy(event);
+        cudaFreeHost(value);
+    }
+
+    void wait() {
+        cuda_check(cudaEventRecord(event), "record stream event");
+        cudaError_t status;
+        while ((status = cudaEventQuery(event)) == cudaErrorNotReady) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        cuda_check(status, "wait for GPU");
+    }
+
+    uint32_t read(const uint32_t* count) {
+        cuda_check(cudaMemcpyAsync(value, count, sizeof(*value), cudaMemcpyDeviceToHost), "read count");
+        wait();
+        return *value;
+    }
+};
+
+// Upload the next batch while the GPU aligns the current one. This holds two
+// batches on the device. Host batches go stale once uploaded, so callers that
+// read them (SAM output and host fragment lists) use one slot synchronously.
+// So do pipes, which would block the worker, and GPUs short of memory.
+class BatchUploader {
+public:
+    struct Slot {
+        DeviceReads first, second;
+        const FastqPipeline::Batch* host = nullptr;
+        uint32_t count = 0;
+        std::exception_ptr error;
+        Slot(uint32_t n, bool paired, bool qualities, cudaStream_t stream)
+            : first(n, qualities, stream), second(paired ? n : 0, qualities, stream) {}
+    };
+
+    BatchUploader(FastqPipeline& source, bool host_batches, double& io_time, StageTimer& timer)
+        : input(source), io_seconds(io_time), profile(timer) {
+        size_t available = 0, total = 0;
+        cuda_check(cudaMemGetInfo(&available, &total), "query GPU memory");
+        const bool background = !host_batches && input.prefetches() && available >= (4ull << 30);
+        if (background) cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "upload stream");
+        try {
+            for (int i = 0; i < (background ? 2 : 1); ++i)
+                slots.push_back(std::make_unique<Slot>(input.capacity(), input.paired(), !host_batches, stream));
+            if (background) worker = std::jthread([this](std::stop_token stop) { run(stop); });
+        } catch (...) {
+            slots.clear();
+            if (stream) cudaStreamDestroy(stream);
+            throw;
+        }
+    }
+    BatchUploader(const BatchUploader&) = delete;
+    BatchUploader& operator=(const BatchUploader&) = delete;
+    ~BatchUploader() {
+        if (worker.joinable()) {
+            worker.request_stop();
+            free_slots.release();
+            worker.join();
+        }
+        slots.clear();
+        if (stream) cudaStreamDestroy(stream);
+    }
+
+    Slot* next() {
+        if (finished) return nullptr;
+        if (worker.joinable()) {
+            // Uploads use their own stream. Finish reading a slot before reusing it.
+            stream_done.wait();
+            if (current >= 0) free_slots.release();
+            ready.acquire();
+        }
+        current = (current + 1) % slots.size();
+        auto& slot = *slots[current];
+        if (!worker.joinable()) fill(slot);
+        finished = slot.error || !slot.count;
+        if (slot.error) std::rethrow_exception(slot.error);
+        return finished ? nullptr : &slot;
+    }
+
+private:
+    FastqPipeline& input;
+    double& io_seconds;
+    StageTimer& profile;
+    cudaStream_t stream = nullptr;
+    std::vector<std::unique_ptr<Slot>> slots;
+    std::counting_semaphore<3> free_slots{2}; // one extra permit for shutdown
+    std::counting_semaphore<2> ready{0};
+    int current = -1;
+    bool finished = false;
+    StreamWaiter stream_done;
+    std::jthread worker;
+
+    void fill(Slot& slot) {
+        slot.host = input.next(io_seconds);
+        slot.count = slot.host ? slot.host->first.count : 0;
+        if (!slot.count) return;
+        if (!stream) profile.start(); // exclude the wait for input
+        slot.first.upload(slot.host->first);
+        if (input.paired()) slot.second.upload(slot.host->second);
+        if (stream) cuda_check(cudaStreamSynchronize(stream), "finish read upload");
+    }
+
+    void run(std::stop_token stop) {
+        for (size_t i = 0; ; i ^= 1) {
+            free_slots.acquire();
+            if (stop.stop_requested()) return;
+            auto& slot = *slots[i];
+            try { fill(slot); }
+            catch (...) { slot.error = std::current_exception(); }
+            const bool done = slot.error || !slot.count;
+            ready.release();
+            if (done) return;
+        }
+    }
+};
+
+// Packed copies of one mate's active reads. Read r starts at offsets[r] / 32 + r.
+class PackedReads {
+    DeviceBuffer<BaseBlock> blocks;
+    size_t capacity = 0;
+
+public:
+    BaseBlock* fit(const DeviceReads& reads) {
+        const size_t needed = reads.capacity / 32 + reads.max_reads;
+        if (needed > capacity) {
+            blocks.allocate(needed);
+            capacity = needed;
+        }
+        return blocks;
+    }
+    BaseBlock* get() const { return blocks; }
 };
 
 // Include GPU buffer teardown in elapsed time, as well as allocation.
@@ -98,29 +286,6 @@ struct AlignmentTimer {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     ~AlignmentTimer() {
         elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    }
-};
-
-// Optional synchronized profiling is kept off the normal execution path.
-struct StageTimer {
-    using Clock = std::chrono::steady_clock;
-    bool enabled;
-    Clock::time_point previous{};
-    double seconds[6]{};
-    void start() {
-        if (enabled) previous = Clock::now();
-    }
-    void finish(unsigned slot) {
-        if (!enabled) return;
-        cuda_check(cudaDeviceSynchronize(), "profile stage");
-        auto now = Clock::now();
-        seconds[slot] += std::chrono::duration<double>(now - previous).count();
-        previous = now;
-    }
-    ~StageTimer() {
-        if (enabled) std::fprintf(stderr,
-            "[nvichip profile] upload=%.3f exact=%.3f seeds=%.3f enumerate=%.3f scoring=%.3f rescue/select=%.3f seconds\n",
-            seconds[0], seconds[1], seconds[2], seconds[5], seconds[3], seconds[4]);
     }
 };
 
@@ -145,6 +310,7 @@ struct DeviceAlignParams {
     int32_t no_overlap, no_contain;
     bool one_mismatch_seed, no_fw, no_rc;
     bool paired, dense_pairs, default_penalties;
+    bool word_parallel;         // penalties fit BaseBlock and scoring is end to end
     char n_function;
     float n_intercept, n_slope;
     char score_function;
@@ -300,8 +466,9 @@ __device__ __forceinline__ void bt2_backward_search(
             kmer = (kmer << 2) | static_cast<uint32_t>(c);
         }
         if (!ok) { lo = hi = 0u; return; }
-        lo = idx.kmer_lo[kmer];
-        hi = idx.kmer_hi[kmer];
+        const KmerRange range = idx.kmers[kmer];
+        lo = range.lo;
+        hi = range.hi;
         pos -= kc;
         matched = kc;
         if (check_depth == matched && depth_cnt) *depth_cnt = hi - lo;
@@ -503,75 +670,209 @@ struct RefAccessor {
     }
 };
 
-// The common end-to-end case has a complete band in one unambiguous
-// reference segment. Carry the start column in the low five bits of each
-// score. A comparison must ignore these bits to preserve diagonal-first
-// tie handling, including when opening and extending a gap have equal cost.
-__device__ __forceinline__ bool higher_score(int a, int b) {
-    return a > (b | 31);
+// ============================================================================
+// Word-parallel comparison of 32 bases at a time
+// ============================================================================
+__global__ void pack_reads_kernel(
+    const uint32_t* __restrict__ active_ids, uint32_t n_active,
+    const uint32_t* __restrict__ offsets, const uint16_t* __restrict__ lengths,
+    const uint8_t* __restrict__ seq, const uint8_t* __restrict__ pen,
+    uint32_t ambiguous_cost, BaseBlock* __restrict__ blocks
+) {
+    const uint32_t a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n_active) return;
+    const uint32_t r = active_ids[a], off = offsets[r];
+    const int len = lengths[r];
+    auto* out = blocks + off / 32 + r;
+    for (int start = 0; start < len; start += 32) {
+        BaseBlock b{};
+        for (int i = 0; i < min(32, len - start); ++i) {
+            const uint32_t base = seq[off + start + i];
+            const uint32_t cost = base >= 4u ? ambiguous_cost : pen[off + start + i];
+            b.lo |= (base & 1u) << i;
+            b.hi |= ((base >> 1) & 1u) << i;
+            b.ambiguous |= (base >> 2) << i;
+            for (int j = 0; j < COST_BITS; ++j) b.cost[j] |= ((cost >> j) & 1u) << i;
+        }
+        *out++ = b;
+    }
 }
 
-__device__ __noinline__ int score_full_band(
-    const DeviceAlignParams& p, const uint8_t* seq, const uint8_t* pen, int len, int rc,
-    const uint8_t* ref, uint32_t jbase, int window, int threshold, int& start, int& span
-) {
-    static_assert(BAND_WIDTH <= 32);
-    constexpr int scale = 32, neg = -100000000;
-    const int ins_open = scale * (p.rfg_open + p.rfg_ext), ins_ext = scale * p.rfg_ext;
-    const int del_open = scale * (p.rdg_open + p.rdg_ext), del_ext = scale * p.rdg_ext;
-    int h[BAND_WIDTH], ins[BAND_WIDTH];
-    // Each row shares all but one reference base with the previous row.
-    uint64_t bases = 0;
-    #pragma unroll
-    for (int k = 0; k < BAND_WIDTH; ++k) {
-        h[k] = k;
-        ins[k] = neg;
-        if (k + 1 < BAND_WIDTH) {
-            uint32_t pos = jbase + k;
-            bases |= uint64_t((ref[pos >> 2] >> (2 * (pos & 3))) & 3u) << (2 * k);
-        }
+struct PackedRead {
+    const BaseBlock* blocks;
+    int len, rc;
+
+    __device__ __forceinline__ int size() const { return (len + 31) >> 5; }
+
+    // Bases [32 * i, 32 * i + 32) of the read in its aligned orientation.
+    __device__ __forceinline__ BaseBlock get(int i) const {
+        if (!rc) return blocks[i];
+        const int start = len - 32 * (i + 1);
+        const int word = max(start, 0) >> 5, shift = start & 31;
+        const BaseBlock a = blocks[word];
+        BaseBlock b{};
+        if (start > 0 && shift) b = blocks[word + 1];
+        auto take = [&](uint32_t x, uint32_t y) {
+            return __brev(start < 0 ? x << -start : __funnelshift_r(x, y, shift));
+        };
+        BaseBlock out;
+        out.lo = ~take(a.lo, b.lo);
+        out.hi = ~take(a.hi, b.hi);
+        out.ambiguous = take(a.ambiguous, b.ambiguous);
+        for (int j = 0; j < COST_BITS; ++j) out.cost[j] = take(a.cost[j], b.cost[j]);
+        return out;
     }
-    for (int i = 0; i < len; ++i) {
-        const uint32_t pos = jbase + i + BAND_WIDTH - 1;
-        bases |= uint64_t((ref[pos >> 2] >> (2 * (pos & 3))) & 3u) << (2 * (BAND_WIDTH - 1));
-        const int rb = read_base_oriented(seq, len, i, rc);
-        const int mismatch = scale * (rb >= 4 ? p.np_penalty : int(read_pen_oriented(pen, len, i, rc)));
-        const bool allow_ins = i >= p.gbar && i < len - p.gbar;
-        const bool allow_del = i + 1 >= p.gbar && i + 1 <= len - p.gbar;
-        int del = neg, row_max = neg;
+};
+
+// Bit planes of 32 reference bases from a joined offset.
+__device__ __forceinline__ uint2 reference_block(const uint8_t* ref4, uint32_t joff) {
+    const auto* words = reinterpret_cast<const uint32_t*>(ref4) + (joff >> 4);
+    const uint32_t shift = (joff & 15u) * 2u;
+    const uint32_t a = words[0], b = words[1], c = words[2];
+    const uint32_t x = __funnelshift_r(a, b, shift), y = __funnelshift_r(b, c, shift);
+    return make_uint2(even_bits(x) | (even_bits(y) << 16), even_bits(x >> 1) | (even_bits(y >> 1) << 16));
+}
+
+__device__ __forceinline__ uint32_t mismatches(const BaseBlock& read, uint32_t lo, uint32_t hi) {
+    return (lo ^ read.lo) | (hi ^ read.hi) | read.ambiguous;
+}
+
+__device__ __forceinline__ int mismatch_cost(const BaseBlock& read, uint32_t mismatch) {
+    int sum = 0;
+    #pragma unroll
+    for (int j = 0; j < COST_BITS; ++j) sum += __popc(mismatch & read.cost[j]) << j;
+    return sum;
+}
+
+// Banded affine-gap alignment of one placement in one unambiguous reference
+// segment, advanced a row at a time so lanes of a warp can work on alignments
+// of different lengths. The low five bits of a score carry the start column.
+// The next bit breaks ties, preferring a diagonal step to an insertion, either
+// to a deletion, and opening a gap to extending one.
+struct BandAligner {
+    static_assert(BAND_WIDTH <= 32);
+    static constexpr int scale = 64, prefer = 32, neg = -(1 << 26);
+    PackedRead read;
+    const uint8_t* ref4;
+    uint32_t jbase;
+    int row, threshold;
+    int h[BAND_WIDTH], ins[BAND_WIDTH];
+    BaseBlock bases;
+    uint2 ref, next_ref;
+
+    __device__ __forceinline__ void start(const PackedRead& r, const uint8_t* reference, uint32_t joff, int min_score) {
+        read = r;
+        ref4 = reference;
+        jbase = joff;
+        row = 0;
+        threshold = max(min_score, int(SCORE_NEG_INF)) * scale; // no 512-base read costs more
+        next_ref = reference_block(ref4, jbase);
         #pragma unroll
         for (int k = 0; k < BAND_WIDTH; ++k) {
-            const int ref_base = (bases >> (2 * k)) & 3;
-            int best = h[k] - (rb == ref_base ? 0 : mismatch);
+            h[k] = prefer | k;
+            ins[k] = neg;
+        }
+    }
+
+    // Returns false once every path scores below the threshold.
+    __device__ __forceinline__ bool step(const DeviceAlignParams& p) {
+        const int bit = row & 31;
+        if (!bit) {
+            bases = read.get(row >> 5);
+            ref = next_ref;
+            next_ref = reference_block(ref4, jbase + row + 32);
+        }
+        const uint32_t lo = __funnelshift_r(ref.x, next_ref.x, bit), hi = __funnelshift_r(ref.y, next_ref.y, bit);
+        auto spread = [&](uint32_t plane) { return uint32_t(-int((plane >> bit) & 1u)); };
+        const uint32_t mism = (lo ^ spread(bases.lo)) | (hi ^ spread(bases.hi)) | spread(bases.ambiguous);
+        int cost = 0;
+        #pragma unroll
+        for (int j = 0; j < COST_BITS; ++j) cost |= ((bases.cost[j] >> bit) & 1u) << j;
+        cost *= scale;
+        // A prohibitive cost disables gaps near the ends of the read.
+        const int bar_ins = row >= p.gbar && row < read.len - p.gbar ? 0 : -neg;
+        const int bar_del = row + 1 >= p.gbar && row + 1 <= read.len - p.gbar ? 0 : -neg;
+        const int ins_open = scale * (p.rfg_open + p.rfg_ext) + bar_ins, ins_ext = scale * p.rfg_ext + bar_ins;
+        const int del_open = scale * (p.rdg_open + p.rdg_ext) + bar_del, del_ext = scale * p.rdg_ext + bar_del;
+        int del = neg, row_max = 2 * neg;
+        #pragma unroll
+        for (int k = 0; k < BAND_WIDTH; ++k) {
+            int best = h[k] - ((mism >> k) & 1u ? cost : 0);
             if (k + 1 < BAND_WIDTH) {
-                const int open = h[k + 1] - ins_open;
-                const int extend = ins[k + 1] - ins_ext;
-                ins[k] = allow_ins ? (higher_score(extend, open) ? extend : open) : neg;
-                if (higher_score(ins[k], best)) best = ins[k];
+                ins[k] = max(max(h[k + 1] - ins_open, ins[k + 1] - ins_ext) & ~prefer, neg);
+                best = max(best, ins[k]) | prefer;
             }
-            // Reopening an existing deletion cannot beat extending it.
-            // Compute the open cost before the loop-carried dependency.
             const int open = best - del_open;
-            if (higher_score(del, best)) best = del;
+            best = max(best, del) | prefer;
             h[k] = best;
             row_max = max(row_max, best);
-            const int extend = del - del_ext;
-            del = allow_del ? (higher_score(extend, open) ? extend : open) : neg;
+            del = max(max(open, del - del_ext) & ~prefer, neg);
         }
-        if (row_max < threshold * scale) return SCORE_NEG_INF;
-        bases >>= 2;
+        ++row;
+        return row_max >= threshold;
     }
-    int best = h[0], last = 0;
-    #pragma unroll
-    for (int k = 1; k < BAND_WIDTH; ++k) {
-        if (higher_score(h[k], best)) {
-            best = h[k];
-            last = k;
+
+    __device__ __forceinline__ int finish(int& first, int& last) const {
+        int top = h[0] | 31;
+        last = 0;
+        first = h[0] & 31;
+        #pragma unroll
+        for (int k = 1; k < BAND_WIDTH; ++k) {
+            if (h[k] > top) {
+                top = h[k] | 31;
+                last = k;
+                first = h[k] & 31;
+            }
         }
+        return top >> 6;
     }
-    start = window + (best & 31);
-    span = len + last - (best & 31);
-    return best >> 5;
+};
+
+// Mask of the first n bits, for any n.
+__device__ __forceinline__ uint32_t low_bits(int n) {
+    return n <= 0 ? 0u : n >= 32 ? ~0u : (1u << n) - 1u;
+}
+
+// Mismatch cost of an ungapped alignment, stopping once it reaches a limit.
+__device__ __forceinline__ int ungapped_cost(const PackedRead& read, const uint8_t* ref4, uint32_t joff, int limit) {
+    int cost = 0;
+    for (int i = 0; i < read.size() && cost < limit; ++i) {
+        const uint2 ref = reference_block(ref4, joff + 32 * i);
+        const BaseBlock bases = read.get(i);
+        cost += mismatch_cost(bases, mismatches(bases, ref.x, ref.y));
+    }
+    return cost;
+}
+
+// Joined offset of a placement's band if it lies in one reference segment.
+__device__ __forceinline__ bool full_band(const Bt2IndexDeviceView& idx, int tid, int pos, int len, uint32_t& jbase) {
+    const int window = pos - BAND_HALF, width = len + 2 * BAND_HALF;
+    if (window < 0 || window + width > int(idx.contig_lengths[tid])) return false;
+    RefAccessor ref;
+    ref.init(idx, tid, window, width);
+    jbase = ref.jbase;
+    return ref.single_seg;
+}
+
+__device__ __forceinline__ int cheapest_gap(const DeviceAlignParams& p) {
+    return min(p.rdg_open + p.rdg_ext, p.rfg_open + p.rfg_ext);
+}
+
+// score_candidate for a complete band of packed bases.
+__device__ __forceinline__ int score_packed(const Bt2IndexDeviceView& idx, const DeviceAlignParams& p,
+                                            const PackedRead& read, int pos, uint32_t jbase, int& start, int& span) {
+    const int cost = ungapped_cost(read, idx.ref4, jbase + BAND_HALF, cheapest_gap(p));
+    start = pos;
+    span = read.len;
+    if (cost < cheapest_gap(p)) return -cost;
+    BandAligner dp;
+    dp.start(read, idx.ref4, jbase, bt2_min_score(read.len, p));
+    while (dp.row < read.len) if (!dp.step(p)) return SCORE_NEG_INF;
+    int first = 0, last = 0;
+    const int score = dp.finish(first, last);
+    start += first - BAND_HALF;
+    span += last - first;
+    return score;
 }
 
 // Ungapped fast path followed by banded affine-gap dynamic programming.
@@ -626,9 +927,13 @@ __device__ __forceinline__ int32_t score_candidate(
 
     RefAccessor racc;
     racc.init(idx, tid, win_start, win_len);
-    if (p.mode == 0 && racc.single_seg && win_len == read_len + 2 * BAND_HALF)
-        return score_full_band(p, seq, pen, read_len, rc, racc.ref4, racc.jbase, win_start,
-                               min_sc, out_start, out_span);
+    // Slide the reference bases under the band to look up just one per row.
+    constexpr uint8_t OUTSIDE = 255;
+    auto reference = [&](int32_t column) -> uint8_t {
+        return column < first_col || column >= win_len ? OUTSIDE : racc.get(column);
+    };
+    uint8_t band[BAND_WIDTH];
+    for (int32_t k = 1; k < BAND_WIDTH; ++k) band[k] = reference(k - 1);
 
     int16_t H[BAND_WIDTH];
     int16_t F[BAND_WIDTH];
@@ -662,15 +967,18 @@ __device__ __forceinline__ int32_t score_candidate(
         int16_t E = SCORE_NEG_INF;
         uint16_t E_scol = 0;
         int16_t row_max = SCORE_NEG_INF;
+        #pragma unroll
+        for (int32_t k = 0; k + 1 < BAND_WIDTH; ++k) band[k] = band[k + 1];
+        band[BAND_WIDTH - 1] = reference(i + BAND_WIDTH - 1);
 
         #pragma unroll
         for (int32_t k = 0; k < BAND_WIDTH; ++k) {
             const int32_t rj = i + k;
             int16_t sub;
-            if (rj < first_col || rj >= win_len) {
+            const uint8_t gb = band[k];
+            if (gb == OUTSIDE) {
                 sub = SCORE_NEG_INF;
             } else {
-                uint8_t gb = racc.get(rj);
                 if (rb >= 4u || gb >= 4u) sub = -np_p;
                 else sub = (rb == gb) ? match_b : -mp;
             }
@@ -827,7 +1135,7 @@ __global__ void stage1_exact_kernel(
     }
 
     int32_t h = (len / 2 < 22) ? (len / 2) : 22;
-    if (h < static_cast<int32_t>(idx.kmer_chars)) h = static_cast<int32_t>(idx.kmer_chars);
+    h = max(h, min(12, static_cast<int32_t>(idx.kmer_chars)));
 
     uint32_t lo_f = 0, hi_f = 0, suf_f = 0;
     uint32_t lo_r = 0, hi_r = 0, suf_r = 0;
@@ -1182,27 +1490,20 @@ __global__ void enumerate_candidates_kernel(
     const auto* seeds = all_seeds + uint64_t(slot) * MAX_SEEDS_TOTAL;
     int max_cands = min(params.max_cands, MAX_CANDS_HARD);
     // Visit nonempty seed intervals in order of increasing occurrence count.
-    SeedHit local_s[MAX_SEEDS_TOTAL];
+    // Sort slot numbers rather than whole hits, which spill to local memory.
+    uint64_t by_count[MAX_SEEDS_TOTAL];
     int32_t ns = 0;
     for (int32_t i = 0; i < MAX_SEEDS_TOTAL; ++i) {
-        if (seeds[i].seed_len) local_s[ns++] = seeds[i];
-    }
-    // Insertion sort by occ (ns <= 32, very fast)
-    for (int32_t i = 1; i < ns; ++i) {
-        SeedHit key = local_s[i];
-        uint32_t key_occ = key.hi - key.lo;
-        int32_t j = i - 1;
-        while (j >= 0 && (local_s[j].hi - local_s[j].lo) > key_occ) {
-            local_s[j + 1] = local_s[j];
-            --j;
-        }
-        local_s[j + 1] = key;
+        if (!seeds[i].seed_len) continue;
+        const uint64_t key = (uint64_t(seeds[i].hi - seeds[i].lo) << 5) | i;
+        int32_t j = ns++;
+        for (; j > 0 && by_count[j - 1] > key; --j) by_count[j] = by_count[j - 1];
+        by_count[j] = key;
     }
 
-    int32_t cand_tid[MAX_CANDS_HARD];
-    int32_t cand_pos[MAX_CANDS_HARD];
-    uint8_t cand_rc[MAX_CANDS_HARD];
-    bool cand_sampled[MAX_CANDS_HARD];
+    // Contig and strand share a word, so a duplicate check loads eight bytes.
+    struct Placement { uint32_t target; int32_t pos; } found[MAX_CANDS_HARD];
+    uint64_t sampled = 0;
     int32_t nc = 0;
 
     // Full-read matches are more informative than high-copy seeds.
@@ -1218,73 +1519,57 @@ __global__ void enumerate_candidates_kernel(
             const auto& sg = idx.segments[segment];
             const uint32_t offset = joff - sg.joined_off;
             if (sg.length - offset < lengths[r]) continue;
-            cand_tid[nc] = sg.tid;
-            cand_pos[nc] = sg.contig_off + offset;
-            cand_sampled[nc] = false;
-            cand_rc[nc++] = rc;
+            found[nc++] = {(sg.tid << 1) | rc, int32_t(sg.contig_off + offset)};
         }
     } else if (er.tid >= 0) {
-        cand_tid[nc] = er.tid;
-        cand_pos[nc] = er.start;
-        cand_sampled[nc] = er.status == 3u;
-        cand_rc[nc++] = er.rc;
+        sampled = er.status == 3u;
+        found[nc++] = {(uint32_t(er.tid) << 1) | er.rc, er.start};
     }
     const int first = nc;
     // Full exact hits consume no DP jobs. For dense, overlapping paired
     // seeds, bound extra extensions by the preset's mate-search effort.
     if (params.dense_pairs) max_cands = min(max_cands, first + params.max_rescue_anchors);
     for (int i = 0; i < first; ++i)
-        cands_out[i] = ScoredCand{cand_tid[i], cand_pos[i], int16_t(lengths[r]), 0, cand_rc[i], 1u, cand_sampled[i]};
+        cands_out[i] = ScoredCand{int32_t(found[i].target >> 1), found[i].pos, int16_t(lengths[r]), 0,
+                                  uint8_t(found[i].target & 1u), 1u, uint16_t((sampled >> i) & 1u)};
 
     // Resolve SA entries from rarest seeds first up to max_cands budget
+    const int tolerance = er.status == 3u ? 0 : 4;
     for (int32_t si = 0; si < ns && nc < max_cands; ++si) {
-        uint32_t lo = local_s[si].lo;
-        uint32_t occ = local_s[si].hi - lo;
-        uint32_t budget = static_cast<uint32_t>(max_cands - nc);
+        const SeedHit seed = seeds[by_count[si] & 31u];
+        const uint32_t occ = seed.hi - seed.lo;
+        const uint32_t budget = static_cast<uint32_t>(max_cands - nc);
         uint32_t take = occ;
         uint32_t stride = 1u;
         uint32_t phase = 0u;
         if (occ > budget) {
             // Sample high-copy intervals so one repeat cannot consume the search budget.
-            uint32_t cap_this = (occ > 100u && nc > 0) ? min(budget, 4u) : min(budget, 12u);
-            if (cap_this < 1u) cap_this = 1u;
-            take = cap_this;
+            take = (occ > 100u && nc > 0) ? min(budget, 4u) : min(budget, 12u);
             stride = occ / take;
-            if (stride < 1u) stride = 1u;
             phase = (read_id * 2654435761u + static_cast<uint32_t>(si) * 131u) % stride;
         }
 
         for (uint32_t k = 0; k < take && nc < max_cands; ++k) {
-            uint32_t row = lo + phase + k * stride;
-            if (row >= local_s[si].hi) break;
-            uint32_t joff = occ == 1 ? local_s[si].singleton : bt2_resolve_sa(idx, row);
-            int32_t seg_i = bt2_find_segment(idx, joff);
+            const uint32_t row = seed.lo + phase + k * stride;
+            if (row >= seed.hi) break;
+            const uint32_t joff = occ == 1 ? seed.singleton : bt2_resolve_sa(idx, row);
+            const int32_t seg_i = bt2_find_segment(idx, joff);
             if (seg_i < 0) continue;
-            const RefSegment& seg = idx.segments[seg_i];
+            const RefSegment seg = idx.segments[seg_i];
             // BWT rows index a concatenated text. A hit may straddle a
             // chromosome boundary or a removed N run and is then not a seed.
-            if (seg.length - (joff - seg.joined_off) < local_s[si].seed_len) continue;
-            int32_t c_pos = static_cast<int32_t>(seg.contig_off + (joff - seg.joined_off)) -
-                            static_cast<int32_t>(local_s[si].seed_off);
-            int32_t c_tid = static_cast<int32_t>(seg.tid);
-            uint8_t c_rc  = local_s[si].rc;
+            if (seg.length - (joff - seg.joined_off) < seed.seed_len) continue;
+            const Placement hit{(seg.tid << 1) | seed.rc,
+                                int32_t(seg.contig_off + (joff - seg.joined_off)) - int32_t(seed.seed_off)};
 
             // Never collapse separate perfect placements in tandem repeats:
             // a single unique mate can have multiple valid nearby partners.
             bool dup = false;
-            for (int32_t j = 0; j < nc; ++j) {
-                if (cand_tid[j] == c_tid && cand_rc[j] == c_rc && abs(cand_pos[j] - c_pos) <= (er.status == 3u ? 0 : 4)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                cand_tid[nc] = c_tid;
-                cand_pos[nc] = c_pos;
-                cand_rc[nc]  = c_rc;
-                cand_sampled[nc] = occ > budget;
-                ++nc;
-            }
+            for (int32_t j = 0; j < nc && !dup; ++j)
+                dup = found[j].target == hit.target && abs(found[j].pos - hit.pos) <= tolerance;
+            if (dup) continue;
+            sampled |= uint64_t(occ > budget) << nc;
+            found[nc++] = hit;
         }
     }
 
@@ -1292,21 +1577,103 @@ __global__ void enumerate_candidates_kernel(
     if (nc <= first) return;
     const uint32_t start = atomicAdd(num_jobs, uint32_t(nc - first));
     for (int i = first; i < nc; ++i) {
-        cands_out[i] = ScoredCand{cand_tid[i], cand_pos[i], 0, 0, cand_rc[i], 0u, cand_sampled[i]};
+        cands_out[i] = ScoredCand{int32_t(found[i].target >> 1), found[i].pos, 0, 0,
+                                  uint8_t(found[i].target & 1u), 0u, uint16_t((sampled >> i) & 1u)};
         jobs[start + i - first] = base + i;
     }
 }
 
-// Separate warps can work on alignments of a single ambiguous read. A
+// Score most placements by word-parallel comparison and queue the rest. A
 // persistent grid avoids synchronizing the host to read the queue length.
+__global__ void settle_placements_kernel(
+    Bt2IndexDeviceView idx, DeviceAlignParams params, const uint32_t* active_ids,
+    const uint32_t* offsets, const uint16_t* lengths, const BaseBlock* blocks,
+    ScoredCand* candidates, const uint32_t* jobs, const uint32_t* num_jobs,
+    uint32_t* full, uint32_t* num_full, uint32_t* partial, uint32_t* num_partial
+) {
+    const uint32_t count = *num_jobs;
+    const int gap_cost = cheapest_gap(params);
+    for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < count; j += gridDim.x * blockDim.x) {
+        const uint32_t i = jobs[j], r = active_ids[i / MAX_CANDS_HARD];
+        auto& c = candidates[i];
+        const PackedRead read{blocks + offsets[r] / 32 + r, lengths[r], c.rc};
+        uint32_t jbase = 0;
+        if (!full_band(idx, c.tid, c.start, read.len, jbase)) {
+            partial[-int(atomicAdd(num_partial, 1u))] = i;
+            continue;
+        }
+        // A gap cannot improve on an ungapped score above the cheapest gap cost.
+        const int cost = ungapped_cost(read, idx.ref4, jbase + BAND_HALF, gap_cost);
+        if (cost >= gap_cost) {
+            // These fields are free until the placement has a score.
+            memcpy(&c.span, &jbase, sizeof(jbase));
+            full[atomicAdd(num_full, 1u)] = i;
+        } else if (-cost >= bt2_min_score(read.len, params)) {
+            c.span = int16_t(read.len);
+            c.score = int16_t(-cost);
+            c.valid = 1;
+        }
+    }
+}
+
+// Alignments vary widely in length because most hopeless ones stop early.
+// Each lane takes the next placement as soon as enough of its warp is idle.
+__global__ void align_placements_kernel(
+    Bt2IndexDeviceView idx, DeviceAlignParams params, const uint32_t* active_ids,
+    const uint32_t* offsets, const uint16_t* lengths, const BaseBlock* blocks,
+    ScoredCand* candidates, const uint32_t* jobs, const uint32_t* num_jobs, uint32_t* next_job
+) {
+    constexpr int REFILL_LANES = 8;
+    const uint32_t count = *num_jobs;
+    BandAligner dp;
+    ScoredCand* current = nullptr;
+    bool busy = false, more = true;
+    for (;;) {
+        const uint32_t running = __ballot_sync(0xffffffffu, busy);
+        const uint32_t waiting = __ballot_sync(0xffffffffu, !busy && more);
+        if (!(running | waiting)) return;
+        if (waiting && (__popc(waiting) >= REFILL_LANES || !running)) {
+            if (!busy && more) {
+                const uint32_t j = atomicAdd(next_job, 1u);
+                more = j < count;
+                if (more) {
+                    const uint32_t i = jobs[j], r = active_ids[i / MAX_CANDS_HARD];
+                    current = candidates + i;
+                    uint32_t jbase;
+                    memcpy(&jbase, &current->span, sizeof(jbase));
+                    const int len = lengths[r];
+                    dp.start(PackedRead{blocks + offsets[r] / 32 + r, len, current->rc}, idx.ref4, jbase,
+                             bt2_min_score(len, params));
+                    busy = true;
+                }
+            }
+        }
+        if (busy) {
+            if (!dp.step(params)) busy = false;
+            else if (dp.row == dp.read.len) {
+                int first = 0, last = 0;
+                const int score = dp.finish(first, last);
+                if (score * BandAligner::scale >= dp.threshold) {
+                    current->start += first - BAND_HALF;
+                    current->span = int16_t(dp.read.len + last - first);
+                    current->score = int16_t(score);
+                    current->valid = 1;
+                }
+                busy = false;
+            }
+        }
+    }
+}
+
+// Separate warps can work on alignments of a single ambiguous read.
 __global__ void score_placements_kernel(
     Bt2IndexDeviceView idx, DeviceAlignParams params, const uint32_t* active_ids,
     const uint32_t* offsets, const uint16_t* lengths, const uint8_t* seq, const uint8_t* pen,
-    ScoredCand* candidates, const uint32_t* jobs, const uint32_t* num_jobs
+    ScoredCand* candidates, const uint32_t* jobs, int stride, const uint32_t* num_jobs
 ) {
     const uint32_t count = *num_jobs;
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < count; j += gridDim.x * blockDim.x) {
-        const uint32_t i = jobs[j], r = active_ids[i / MAX_CANDS_HARD];
+        const uint32_t i = jobs[int64_t(j) * stride], r = active_ids[i / MAX_CANDS_HARD];
         const uint32_t off = offsets[r];
         const int len = lengths[r];
         auto& c = candidates[i];
@@ -1352,10 +1719,11 @@ struct PlacementQueue {
 
     StageTimer& profile;
     DeviceBuffer<uint8_t> workspace;
-    DeviceBuffer<uint32_t> count;
+    DeviceBuffer<uint32_t> count, unsettled;
     uint32_t* jobs;
-    PlacementQueue(uint32_t capacity, StageTimer& timer)
-        : profile(timer), workspace(capacity * bytes_per_read), count(1),
+    PlacementQueue(uint32_t capacity, StageTimer& timer, bool word_parallel)
+        : profile(timer), workspace(capacity * bytes_per_read), count(4),
+          unsettled(word_parallel ? size_t(capacity) * MAX_CANDS_HARD : 0),
           jobs(reinterpret_cast<uint32_t*>(workspace.get() + capacity * seed_bytes)) {}
 
     SeedHit* seeds() { return reinterpret_cast<SeedHit*>(workspace.get()); }
@@ -1364,16 +1732,32 @@ struct PlacementQueue {
         return reinterpret_cast<RescueResult*>(workspace.get() + capacity * sizeof(RescueProbe));
     }
 
-    void score(Bt2IndexDeviceView idx, DeviceAlignParams params, const DeviceReads& reads,
+    void score(Bt2IndexDeviceView idx, DeviceAlignParams params, const DeviceReads& reads, PackedReads& packed,
                const uint32_t* active, uint32_t n, const ExactResult* exact, const uint32_t* order,
                const SeedHit* seeds, ScoredCand* candidates, int32_t* counts) {
-        cuda_check(cudaMemset(count.get(), 0, sizeof(uint32_t)), "clear placement queue");
+        cuda_check(cudaMemset(count.get(), 0, 4 * sizeof(uint32_t)), "clear placement queue");
         enumerate_candidates_kernel<<<(n + 127) / 128, 128>>>(idx, params, active, n, reads.lengths,
             exact, order, seeds, candidates, counts, jobs, count);
         profile.finish(5);
         const uint32_t blocks = std::min(8192u, (n * MAX_CANDS_HARD + 127) / 128);
+        const uint32_t *queue = jobs, *queued = count;
+        int stride = 1;
+        if (params.word_parallel) {
+            auto* bases = packed.fit(reads);
+            pack_reads_kernel<<<(n + 127) / 128, 128>>>(active, n, reads.offsets, reads.lengths,
+                reads.seq, reads.pen, params.np_penalty, bases);
+            // Full bands fill the queue from the front, partial ones the back.
+            auto* partial = unsettled + size_t(n) * MAX_CANDS_HARD - 1;
+            settle_placements_kernel<<<blocks, 128>>>(idx, params, active, reads.offsets, reads.lengths,
+                bases, candidates, jobs, count, unsettled, count + 1, partial, count + 2);
+            align_placements_kernel<<<blocks, 128>>>(idx, params, active, reads.offsets, reads.lengths,
+                bases, candidates, unsettled, count + 1, count + 3);
+            queue = partial;
+            queued = count + 2;
+            stride = -1;
+        }
         score_placements_kernel<<<blocks, 128>>>(idx, params, active, reads.offsets, reads.lengths,
-            reads.seq, reads.pen, candidates, jobs, count);
+            reads.seq, reads.pen, candidates, queue, stride, queued);
     }
 };
 
@@ -1606,13 +1990,15 @@ __global__ void pe_mate_rescue_warp_kernel(
     const uint8_t* __restrict__ seq1, const uint8_t* __restrict__ pen1,
     const uint32_t* __restrict__ off2, const uint16_t* __restrict__ len2,
     const uint8_t* __restrict__ seq2, const uint8_t* __restrict__ pen2,
+    const BaseBlock* __restrict__ blocks1, const BaseBlock* __restrict__ blocks2,
     const RescueTask* __restrict__ tasks,
     uint32_t n_tasks,
     RescueProbe* __restrict__ probes
 ) {
     constexpr int32_t WARPS_PER_BLOCK = 4;
     constexpr int32_t MAX_WIN = 1536; // shared-memory tile, overlapping the next by mlen - 1
-    __shared__ uint8_t s_ref[WARPS_PER_BLOCK][MAX_WIN];
+    __shared__ __align__(8) uint8_t s_ref[WARPS_PER_BLOCK][MAX_WIN]; // or pairs of bit planes
+    __shared__ BaseBlock s_mate[WARPS_PER_BLOCK][16]; // up to 512 bases
 
     const uint32_t warp_in_blk = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -1663,9 +2049,21 @@ __global__ void pe_mate_rescue_warp_kernel(
     uint8_t* wref = s_ref[warp_in_blk];
     RefAccessor ref;
     ref.init(idx, t.tid, w_start, w_end - w_start);
+    // Compare 32 bases at a time in windows free of ambiguous reference bases.
+    const bool word_parallel = params.word_parallel && ref.single_seg && mlen <= 512;
+    const PackedRead mate{(rescue_r2 ? blocks2 : blocks1) + (rescue_r2 ? off2[pair_id] : off1[pair_id]) / 32 + pair_id,
+                          mlen, mate_rc};
+    BaseBlock* bases = s_mate[warp_in_blk];
+    auto* planes = reinterpret_cast<uint2*>(wref);
+    if (word_parallel && int(lane) < mate.size()) bases[lane] = mate.get(lane);
     for (int tile = 0; tile <= w_end - w_start - mlen; tile += MAX_WIN - mlen + 1) {
         const int32_t tile_len = min(MAX_WIN, w_end - w_start - tile);
-        for (int32_t i = lane; i < tile_len; i += 32) wref[i] = ref.get(tile + i);
+        if (word_parallel) {
+            for (int32_t i = lane; 32 * i < tile_len + 32; i += 32)
+                planes[i] = reference_block(idx.ref4, ref.jbase + tile + 32 * i);
+        } else {
+            for (int32_t i = lane; i < tile_len; i += 32) wref[i] = ref.get(tile + i);
+        }
         __syncwarp();
         for (int32_t o = lane; o <= tile_len - mlen; o += 32) {
             // Invalid offsets must not occupy both probe slots. With
@@ -1679,7 +2077,19 @@ __global__ void pe_mate_rescue_warp_kernel(
             int32_t sc = 0;
             int32_t m_left = 0, m_right = 0;
             int32_t ref_n = 0;
-            for (int32_t i = 0; i < mlen; ++i) {
+            if (word_parallel) {
+                uint2 first = planes[o >> 5];
+                for (int32_t i = 0; i < mate.size(); ++i) {
+                    const uint2 next = planes[(o >> 5) + i + 1];
+                    const uint32_t mism = mismatches(bases[i], __funnelshift_r(first.x, next.x, o & 31),
+                                                     __funnelshift_r(first.y, next.y, o & 31));
+                    sc -= mismatch_cost(bases[i], mism);
+                    const uint32_t left = low_bits(half_l - 32 * i);
+                    m_left += __popc(~mism & left);
+                    m_right += __popc(~mism & low_bits(mlen - 32 * i) & ~left);
+                    first = next;
+                }
+            } else for (int32_t i = 0; i < mlen; ++i) {
                 uint8_t rb = read_base_oriented(mseq, mlen, i, mate_rc);
                 uint8_t gb = wref[o + i];
                 if (rb >= 4u || gb >= 4u) {
@@ -1747,6 +2157,7 @@ __global__ void score_rescues_kernel(
     const uint8_t* __restrict__ seq1, const uint8_t* __restrict__ pen1,
     const uint32_t* __restrict__ off2, const uint16_t* __restrict__ len2,
     const uint8_t* __restrict__ seq2, const uint8_t* __restrict__ pen2,
+    const BaseBlock* __restrict__ blocks1, const BaseBlock* __restrict__ blocks2,
     const RescueTask* __restrict__ tasks,
     uint32_t n_tasks,
     const RescueProbe* __restrict__ probes, RescueResult* __restrict__ results
@@ -1768,6 +2179,8 @@ __global__ void score_rescues_kernel(
     const uint8_t* mseq = (rescue_r2 ? seq2 : seq1) + (rescue_r2 ? off2[pair_id] : off1[pair_id]);
     const uint8_t* mpen = (rescue_r2 ? pen2 : pen1) + (rescue_r2 ? off2[pair_id] : off1[pair_id]);
 
+    const PackedRead mate{(rescue_r2 ? blocks2 : blocks1) + (rescue_r2 ? off2[pair_id] : off1[pair_id]) / 32 + pair_id,
+                          mlen, mate_rc};
     const int min_score = bt2_min_score(mlen, params);
     const int gap_cost = min(params.rdg_open + params.rdg_ext, params.rfg_open + params.rfg_ext);
     // Bowtie2 keeps a placement of the mate only if it shares no cell with an
@@ -1792,7 +2205,10 @@ __global__ void score_rescues_kernel(
     } else {
         auto extend = [&](int pos) {
             int start = 0, span = 0;
-            int sc = score_candidate(idx, params, mseq, mpen, mlen, mate_rc, t.tid, pos, start, span);
+            uint32_t jbase = 0;
+            const int sc = params.word_parallel && full_band(idx, t.tid, pos, mlen, jbase)
+                ? score_packed(idx, params, mate, pos, jbase, start, span)
+                : score_candidate(idx, params, mseq, mpen, mlen, mate_rc, t.tid, pos, start, span);
             if (place(start, span, sc) && (!best.valid || sc > best.score))
                 best = RescueResult{start, int16_t(span), int16_t(sc), 1u};
         };
@@ -2063,6 +2479,8 @@ DeviceAlignParams make_device_params(const AlignConfig& cfg, bool paired) {
     p.dense_pairs = paired && cfg.mode == AlignMode::EndToEnd && cfg.preset == AlignPreset::VerySensitive;
     p.default_penalties = cfg.mismatch_max == 6 && cfg.mismatch_min == 2 &&
                           cfg.rdg_open == 5 && cfg.rdg_ext == 3 && cfg.rfg_open == 5 && cfg.rfg_ext == 3;
+    p.word_parallel = cfg.mode == AlignMode::EndToEnd && cfg.mismatch_max <= MAX_BLOCK_COST &&
+                      cfg.np_penalty >= 0 && cfg.np_penalty <= MAX_BLOCK_COST;
     p.match_bonus = cfg.match_bonus;
     p.np_penalty = cfg.np_penalty;
     p.rdg_open = cfg.rdg_open;
@@ -2120,23 +2538,23 @@ static void align_single_batches(const Bt2Index& index, FastqPipeline& input, co
     const Bt2IndexDeviceView d_idx = index.device_view();
     SamWriter sam(index, cfg);
 
-    DeviceReads reads(B);
+    PackedReads packed;
     DeviceBuffer<ScoredCand> candidates(size_t(B) * MAX_CANDS_HARD);
     DeviceBuffer<int32_t> counts(B);
     DeviceBuffer<ExactResult> d_exact(B);
     DeviceBuffer<AlignedFragment> d_frags(B);
     DeviceBuffer<uint32_t> d_active_ids(B), d_active_cnt(1), d_order(B), d_stats(8);
-    PlacementQueue placements(B, profile);
+    PlacementQueue placements(B, profile, dparams.word_parallel);
     auto* d_seeds = placements.seeds();
     cuda_check(cudaMemset(d_stats, 0, 8 * sizeof(uint32_t)), "memset d_stats");
 
     std::vector<AlignedFragment> h_frags(device && !cfg.emit_sam ? 0 : B);
-    while (const auto* batch = input.next(stats.io_time_s)) {
-        const uint32_t cur_n = batch->first.count;
+    StreamWaiter counter;
+    BatchUploader uploads(input, !device || cfg.emit_sam || cfg.profile, stats.io_time_s, profile);
+    while (auto* batch = uploads.next()) {
+        const uint32_t cur_n = batch->count;
         dparams.first_read = static_cast<uint32_t>(stats.total_input) + cfg.tie_seed;
-        const auto& b = batch->first;
-        profile.start();
-        reads.upload(b);
+        const auto& reads = batch->first;
         cuda_check(cudaMemset(d_active_cnt, 0, sizeof(uint32_t)), "zero active_cnt");
 
         constexpr uint32_t TPB = 256;
@@ -2147,8 +2565,7 @@ static void align_single_batches(const Bt2Index& index, FastqPipeline& input, co
         stage1_exact_kernel<<<grid, TPB>>>(d_idx, dparams, reads.offsets, reads.lengths, reads.seq, cur_n, d_exact);
         se_finalize_stage1_kernel<<<grid, TPB>>>(dparams, reads.pen, reads.offsets, d_exact, reads.lengths, cur_n, d_frags, d_active_ids, d_active_cnt, d_stats);
 
-        uint32_t n_active = 0;
-        cuda_check(cudaMemcpy(&n_active, d_active_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H active_cnt");
+        const uint32_t n_active = counter.read(d_active_cnt);
 
         // Stages 2-4 on active reads only
         profile.finish(1);
@@ -2162,7 +2579,7 @@ static void align_single_batches(const Bt2Index& index, FastqPipeline& input, co
 
             profile.finish(2);
             uint32_t act_grid = (n_active + 127) / 128;
-            placements.score(d_idx, dparams, reads, d_active_ids, n_active, d_exact,
+            placements.score(d_idx, dparams, reads, packed, d_active_ids, n_active, d_exact,
                              d_order, d_seeds, candidates, counts);
             se_select_kernel<<<act_grid, 128>>>(dparams, d_active_ids, n_active, reads.lengths, d_exact,
                 d_order, d_seeds, candidates, counts, d_frags, d_stats);
@@ -2172,8 +2589,9 @@ static void align_single_batches(const Bt2Index& index, FastqPipeline& input, co
         cuda_check(cudaGetLastError(), "SE align kernels");
         if (!h_frags.empty()) cuda_check(cudaMemcpy(h_frags.data(), d_frags, cur_n * sizeof(AlignedFragment), cudaMemcpyDeviceToHost), "D2H frags");
 
+        const auto& b = batch->host->first; // stale unless uploads are synchronous
         if (cfg.emit_sam) sam.write(b, h_frags);
-        if (device) device->append(d_frags, cur_n, b.quality_sums.data());
+        if (device) device->append(d_frags, cur_n, reads.quality_sums ? reads.quality_sums.get() : b.quality_sums.data());
 
         // Collect mapped fragments (unmapped stay counted in stats)
         if (!device && !cfg.sam_only) for (uint32_t i = 0; i < cur_n; ++i) {
@@ -2224,11 +2642,11 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     SamWriter sam(index, cfg);
     DeviceBuffer<PairTrace> d_trace(cfg.emit_sam ? B : 0);
     std::vector<PairTrace> trace(cfg.emit_sam ? B : 0);
-    DeviceReads mate1(B), mate2(B);
+    PackedReads packed1, packed2;
     DeviceBuffer<ExactResult> d_ex1(B), d_ex2(B);
     DeviceBuffer<AlignedFragment> d_frags(B);
     DeviceBuffer<uint32_t> d_active_ids(B), d_active_cnt(1), d_order(B), d_stats(8);
-    PlacementQueue placements(B, profile);
+    PlacementQueue placements(B, profile, dparams.word_parallel);
     auto* d_seeds = placements.seeds();
     const size_t candidates = static_cast<size_t>(B) * MAX_CANDS_HARD;
     DeviceBuffer<ScoredCand> d_cands1(candidates), d_cands2(candidates);
@@ -2244,17 +2662,16 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
     cuda_check(cudaMemset(d_stats, 0, 8 * sizeof(uint32_t)), "memset d_stats");
 
     std::vector<AlignedFragment> h_frags(device && !cfg.emit_sam ? 0 : B);
-    while (const auto* batch = input.next(stats.io_time_s)) {
-        const uint32_t cur_n = batch->first.count;
+    StreamWaiter counter;
+    BatchUploader uploads(input, !device || cfg.emit_sam || cfg.profile, stats.io_time_s, profile);
+    while (auto* batch = uploads.next()) {
+        const uint32_t cur_n = batch->count;
         dparams.first_read = static_cast<uint32_t>(stats.total_input) + cfg.tie_seed;
-        const auto& r1 = batch->first;
-        const auto& r2 = batch->second;
-        profile.start();
+        const auto& mate1 = batch->first;
+        const auto& mate2 = batch->second;
         // FR pairing flips the strand restrictions on the second mate.
         auto mate2_params = dparams;
         std::swap(mate2_params.no_fw, mate2_params.no_rc);
-        mate1.upload(r1);
-        mate2.upload(r2);
         cuda_check(cudaMemset(d_active_cnt, 0, sizeof(uint32_t)), "zero active_cnt");
 
         constexpr uint32_t TPB = 256;
@@ -2268,8 +2685,7 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
             d_ex1, d_ex2, mate1.lengths, mate2.lengths, dparams, cur_n, d_frags, d_active_ids, d_active_cnt, d_trace, d_stats
         );
 
-        uint32_t n_active = 0;
-        cuda_check(cudaMemcpy(&n_active, d_active_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H active_cnt");
+        const uint32_t n_active = counter.read(d_active_cnt);
 
         profile.finish(1);
         if (n_active > 0) {
@@ -2282,7 +2698,7 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
             );
             profile.finish(2);
             uint32_t act_grid = (n_active + 127) / 128;
-            placements.score(d_idx, dparams, mate1, d_active_ids, n_active, d_ex1,
+            placements.score(d_idx, dparams, mate1, packed1, d_active_ids, n_active, d_ex1,
                              d_order, d_seeds, d_cands1, d_nc1);
             rank_mates_kernel<<<act_grid, 128>>>(d_active_ids, n_active, d_ex1, d_cands1, d_nc1);
             profile.finish(3);
@@ -2291,7 +2707,7 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
                 d_idx, mate2_params, d_active_ids, n_active, mate2.offsets, mate2.lengths, mate2.seq, d_order, d_stats + 5, d_seeds
             );
             profile.finish(2);
-            placements.score(d_idx, dparams, mate2, d_active_ids, n_active, d_ex2,
+            placements.score(d_idx, dparams, mate2, packed2, d_active_ids, n_active, d_ex2,
                              d_order, d_seeds, d_cands2, d_nc2);
             rank_mates_kernel<<<act_grid, 128>>>(d_active_ids, n_active, d_ex2, d_cands2, d_nc2);
             profile.finish(3);
@@ -2302,8 +2718,7 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
                 d_tasks, d_task_off, d_task_cnt, d_total_tasks
             );
 
-            uint32_t n_tasks = 0;
-            cuda_check(cudaMemcpy(&n_tasks, d_total_tasks, sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H n_tasks");
+            const uint32_t n_tasks = counter.read(d_total_tasks);
 
             // Stage 4b: Warp-cooperative mate rescue
             if (n_tasks > 0) {
@@ -2313,12 +2728,14 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
                     d_idx, dparams, d_active_ids,
                     mate1.offsets, mate1.lengths, mate1.seq, mate1.pen,
                     mate2.offsets, mate2.lengths, mate2.seq, mate2.pen,
+                    packed1.get(), packed2.get(),
                     d_tasks, n_tasks, d_probes
                 );
                 score_rescues_kernel<<<(n_tasks + 127) / 128, 128>>>(
                     d_idx, dparams, d_active_ids,
                     mate1.offsets, mate1.lengths, mate1.seq, mate1.pen,
                     mate2.offsets, mate2.lengths, mate2.seq, mate2.pen,
+                    packed1.get(), packed2.get(),
                     d_tasks, n_tasks, d_probes, d_rescue_res
                 );
             }
@@ -2337,11 +2754,14 @@ static void align_paired_batches(const Bt2Index& index, FastqPipeline& input, co
         cuda_check(cudaGetLastError(), "PE align kernels");
         if (!h_frags.empty()) cuda_check(cudaMemcpy(h_frags.data(), d_frags, cur_n * sizeof(AlignedFragment), cudaMemcpyDeviceToHost), "D2H PE frags");
 
+        const auto& r1 = batch->host->first; // stale unless uploads are synchronous
+        const auto& r2 = batch->host->second;
         if (cfg.emit_sam) {
             cuda_check(cudaMemcpy(trace.data(), d_trace.get(), cur_n * sizeof(PairTrace), cudaMemcpyDeviceToHost), "pair SAM details");
             sam.write(r1, h_frags, &r2, trace.data());
         }
-        if (device) device->append(d_frags, cur_n, r1.quality_sums.data(), r2.quality_sums.data());
+        if (device) device->append(d_frags, cur_n, mate1.quality_sums ? mate1.quality_sums.get() : r1.quality_sums.data(),
+                                   mate2.quality_sums ? mate2.quality_sums.get() : r2.quality_sums.data());
         if (!device && !cfg.sam_only) for (uint32_t i = 0; i < cur_n; ++i) {
             if (h_frags[i].tid >= 0) {
                 if (duplicate_scores) duplicate_scores->push_back(uint32_t(r1.quality_sums[i]) + r2.quality_sums[i]);

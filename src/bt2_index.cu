@@ -122,15 +122,6 @@ void read_exact(std::ifstream& f, T* dst, size_t count, const std::string& path)
     }
 }
 
-// Compact the even bits of a packed 16-base word into the low half.
-__device__ __forceinline__ uint32_t even_bits(uint32_t x) {
-    x &= 0x55555555u;
-    x = (x | (x >> 1)) & 0x33333333u;
-    x = (x | (x >> 2)) & 0x0f0f0f0fu;
-    x = (x | (x >> 4)) & 0x00ff00ffu;
-    return (x | (x >> 8)) & 0xffffu;
-}
-
 // Convert the uploaded index in place. Each thread owns eight bytes.
 __global__ void prepare_bwt_kernel(uint2* data, uint32_t sides, uint4 fchr) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -145,36 +136,20 @@ __global__ void prepare_bwt_kernel(uint2* data, uint32_t sides, uint4 fchr) {
     }
 }
 
-// Expand Bowtie2's 10-mer ftab (4^10 entries) into a 12-mer LUT (4^12 = 16.77M entries)
-// in ~15 ms on RTX 4090. Key is MSB-first: k12 = (c0 << 22) | (c1 << 20) | k10.
-__global__ void build_12mer_lut_kernel(
-    const uint32_t* __restrict__ ebwt,
-    uint32_t z_off,
-    const uint32_t* __restrict__ ftab10_lo,
-    const uint32_t* __restrict__ ftab10_hi,
-    uint32_t* __restrict__ kmer12_lo,
-    uint32_t* __restrict__ kmer12_hi
-) {
-    constexpr uint32_t N12 = 1u << 24;
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N12) return;
-
-    uint32_t k10 = idx & ((1u << 20) - 1u);
-    uint32_t c1  = (idx >> 20) & 3u;
-    uint32_t c0  = (idx >> 22) & 3u;
-
-    uint32_t lo = ftab10_lo[k10];
-    uint32_t hi = ftab10_hi[k10];
-    if (lo < hi) {
-        lo = bwt_rank(ebwt, z_off, lo, c1);
-        hi = bwt_rank(ebwt, z_off, hi, c1);
-        if (lo < hi) {
-            lo = bwt_rank(ebwt, z_off, lo, c0);
-            hi = bwt_rank(ebwt, z_off, hi, c0);
-        }
+// Extend Bowtie2's 10-mer intervals to longer k-mers. The key holds the first
+// base in its highest bits, so each added base prepends to the shorter k-mer.
+__global__ void extend_kmers_kernel(const uint32_t* __restrict__ ebwt, uint32_t z_off,
+                                    const KmerRange* __restrict__ shorter, uint32_t short_chars,
+                                    KmerRange* __restrict__ longer, uint32_t long_chars) {
+    const uint32_t key = blockIdx.x * blockDim.x + threadIdx.x;
+    if (key >= 1u << (2 * long_chars)) return;
+    KmerRange range = shorter[key & ((1u << (2 * short_chars)) - 1u)];
+    for (uint32_t i = short_chars; i < long_chars && range.lo < range.hi; ++i) {
+        const uint32_t base = (key >> (2 * i)) & 3u;
+        range.lo = bwt_rank(ebwt, z_off, range.lo, base);
+        range.hi = bwt_rank(ebwt, z_off, range.hi, base);
     }
-    kmer12_lo[idx] = lo;
-    kmer12_hi[idx] = hi;
+    longer[key] = range;
 }
 
 } // namespace
@@ -193,8 +168,7 @@ void Bt2Index::release_gpu() {
     free_ptr(d_ebwt_);
     free_ptr(d_offs_);
     free_ptr(d_ref4_);
-    free_ptr(d_kmer_lo_);
-    free_ptr(d_kmer_hi_);
+    free_ptr(d_kmers_);
     free_ptr(d_segments_);
     free_ptr(d_contig_seg_beg_);
     free_ptr(d_contig_seg_end_);
@@ -204,7 +178,7 @@ void Bt2Index::release_gpu() {
     d_view_ = Bt2IndexDeviceView{};
 }
 
-void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
+void Bt2Index::load(const std::string& prefix, bool extend_kmers) {
     release_gpu();
     auto t0 = std::chrono::steady_clock::now();
 
@@ -346,8 +320,7 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
 
     // Resolve ftab/eftab into clean [lo, hi) arrays
     const uint32_t n_k10 = 1u << (2 * ftab_chars);
-    std::vector<uint32_t> ftab_lo(n_k10);
-    std::vector<uint32_t> ftab_hi(n_k10);
+    std::vector<KmerRange> kmers(n_k10);
     auto boundary = [&](uint32_t value, bool high) {
         if (value <= length_) return value;
         const size_t e = size_t(~value) * 2 + high;
@@ -355,9 +328,8 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
         return eftab[e];
     };
     for (uint32_t k = 0; k < n_k10; ++k) {
-        ftab_lo[k] = boundary(ftab[k], true);
-        ftab_hi[k] = boundary(ftab[k + 1], false);
-        if (ftab_lo[k] > ftab_hi[k] || ftab_hi[k] > bwt_len_)
+        kmers[k] = {boundary(ftab[k], true), boundary(ftab[k + 1], false)};
+        if (kmers[k].lo > kmers[k].hi || kmers[k].hi > bwt_len_)
             throw std::runtime_error("Invalid Bowtie2 k-mer interval");
     }
 
@@ -397,45 +369,38 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
     cuda_check(cudaMalloc(&d_contig_lengths_, contig_lengths_.size() * sizeof(uint32_t)), "malloc d_contig_lengths");
     cuda_check(cudaMemcpy(d_contig_lengths_, contig_lengths_.data(), contig_lengths_.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "memcpy d_contig_lengths");
 
-    // Build 12-mer LUT on GPU (or keep 10-mer if disabled / ftab_chars != 10)
+    // Build a longer k-mer table on the GPU, or keep Bowtie2's.
     uint32_t kmer_chars = static_cast<uint32_t>(ftab_chars);
-    DeviceBuffer<uint32_t> d_f10_lo, d_f10_hi;
-    if (build_12mer_lut && ftab_chars == 10) {
-        d_f10_lo.allocate(n_k10);
-        d_f10_hi.allocate(n_k10);
-        d_f10_lo.upload(ftab_lo.data(), n_k10);
-        d_f10_hi.upload(ftab_hi.data(), n_k10);
-
-        constexpr uint32_t N12 = 1u << 24;
-        cuda_check(cudaMalloc(&d_kmer_lo_, N12 * sizeof(uint32_t)), "malloc d_kmer12_lo");
-        cuda_check(cudaMalloc(&d_kmer_hi_, N12 * sizeof(uint32_t)), "malloc d_kmer12_hi");
-
-        constexpr uint32_t TPB = 256;
-        build_12mer_lut_kernel<<<(N12 + TPB - 1) / TPB, TPB>>>(
-            d_ebwt_, z_off_,
-            d_f10_lo, d_f10_hi, d_kmer_lo_, d_kmer_hi_
-        );
-        cuda_check(cudaGetLastError(), "build_12mer_lut_kernel");
+    DeviceBuffer<KmerRange> d_ftab(n_k10);
+    d_ftab.upload(kmers.data(), n_k10);
+    if (extend_kmers && ftab_chars == 10) {
+        // Longer k-mers pay off when most of them occur in the genome. Give the
+        // table at most an eighth of the free memory. 13-mers need 512 MiB.
+        size_t available = 0, total = 0;
+        cuda_check(cudaMemGetInfo(&available, &total), "query GPU memory");
         kmer_chars = 12;
-    } else {
-        cuda_check(cudaMalloc(&d_kmer_lo_, n_k10 * sizeof(uint32_t)), "malloc d_kmer_lo");
-        cuda_check(cudaMalloc(&d_kmer_hi_, n_k10 * sizeof(uint32_t)), "malloc d_kmer_hi");
-        cuda_check(cudaMemcpy(d_kmer_lo_, ftab_lo.data(), n_k10 * sizeof(uint32_t), cudaMemcpyHostToDevice), "memcpy kmer_lo");
-        cuda_check(cudaMemcpy(d_kmer_hi_, ftab_hi.data(), n_k10 * sizeof(uint32_t), cudaMemcpyHostToDevice), "memcpy kmer_hi");
+        while (kmer_chars < 13 && (1ull << (2 * kmer_chars + 2)) <= length_ &&
+               (sizeof(KmerRange) << (2 * kmer_chars + 2)) <= available / 8) ++kmer_chars;
     }
+    const size_t n_kmers = size_t(1) << (2 * kmer_chars);
+    cuda_check(cudaMalloc(&d_kmers_, n_kmers * sizeof(KmerRange)), "allocate k-mer table");
+    extend_kmers_kernel<<<(n_kmers + 255) / 256, 256>>>(d_ebwt_, z_off_, d_ftab, ftab_chars, d_kmers_, kmer_chars);
+    cuda_check(cudaGetLastError(), "extend k-mer table");
 
     cuda_check(cudaMalloc(&d_offs_, offs_len * sizeof(uint32_t)), "malloc d_offs");
     upload.copy_fd(d_offs_, offsets_fd.fd, 4, offs_len * sizeof(uint32_t), p2);
 
-    cuda_check(cudaMalloc(&d_ref4_, ref4_bytes), "malloc d_ref4");
+    // Word-parallel comparison reads whole blocks past the end of a window.
+    constexpr size_t ref4_padding = 32;
+    cuda_check(cudaMalloc(&d_ref4_, ref4_bytes + ref4_padding), "malloc d_ref4");
+    cuda_check(cudaMemset(d_ref4_ + ref4_bytes, 0, ref4_padding), "pad d_ref4");
     upload.copy_fd(d_ref4_, ref_fd.fd, 0, ref4_bytes, p4);
     cuda_check(cudaDeviceSynchronize(), "finish index load");
 
     d_view_.ebwt = d_ebwt_;
     d_view_.offs = d_offs_;
     d_view_.ref4 = d_ref4_;
-    d_view_.kmer_lo = d_kmer_lo_;
-    d_view_.kmer_hi = d_kmer_hi_;
+    d_view_.kmers = d_kmers_;
     d_view_.segments = d_segments_;
     d_view_.contig_seg_beg = d_contig_seg_beg_;
     d_view_.contig_seg_end = d_contig_seg_end_;
@@ -453,8 +418,11 @@ void Bt2Index::load(const std::string& prefix, bool build_12mer_lut) {
     load_time_s_ = std::chrono::duration<double>(t1 - t0).count();
 }
 
-std::vector<uint8_t> Bt2Index::reference_bases(int32_t tid, int32_t start, int32_t span) const {
+void Bt2Index::map_reference() const {
     if (!reference_ && !reference_path_.empty()) reference_ = std::make_unique<MappedFile>(reference_path_);
+}
+
+std::vector<uint8_t> Bt2Index::reference_bases(int32_t tid, int32_t start, int32_t span) const {
     if (!reference_ || tid < 0 || uint32_t(tid) >= n_contigs() || start < 0 ||
         span <= 0 || int64_t(start) + span > contigs_[tid].length)
         throw std::runtime_error("SAM alignment falls outside the reference");

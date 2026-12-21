@@ -169,10 +169,6 @@ public:
     ~GzipBlocks() { release_single(); }
 
     size_t offset() const { return pos; }
-    size_t members() const { return slices.size(); }
-    size_t boundary(size_t i) const {
-        return i == slices.size() ? slices.back().dst + slices.back().bytes : slices[i].dst;
-    }
 
     // Fast 10-byte gzip header finder (uses AVX2 2-byte magic filter before 10-byte verify).
     static const uint8_t* find_gzip_header(const uint8_t* hay, size_t len, const uint8_t* needle10) {
@@ -255,7 +251,7 @@ public:
         if (slices.empty()) return {};
         int failed = 0;
         const int n = static_cast<int>(slices.size());
-        #pragma omp parallel for schedule(static) num_threads(std::min(threads, n)) reduction(|:failed)
+        #pragma omp parallel for schedule(dynamic) num_threads(std::min(threads, n)) reduction(|:failed)
         for (int i = 0; i < n; ++i) {
             const auto& s = slices[i];
             failed |= !decode(data + s.src, s.size, dest + s.dst, s.bytes);

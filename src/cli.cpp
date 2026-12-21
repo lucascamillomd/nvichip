@@ -106,7 +106,7 @@ Alignment options
   -X, --maxins N            Max PE fragment span (default: 500; 1000 for CUT&RUN/CUT&Tag)
   --dovetail                Allow dovetailing PE mates (default: off; on for CUT&RUN/CUT&Tag)
   --batch-size <int>        Reads/pairs per GPU batch (default: 524288 SE / 262144 PE)
-  --no-12mer-lut            Use Bowtie2 10-mer ftab directly instead of building GPU 12-mer LUT
+  --no-12mer-lut            Use Bowtie2 10-mer ftab directly instead of building a longer GPU lookup table
 
 Filtering and duplicate selection
   --min-mapq <int>          Minimum MAPQ (default: 30)

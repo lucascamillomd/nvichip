@@ -213,7 +213,7 @@ def test_repetitive_anchors(binary, docker_image, work):
 
 def test_index_boundaries(binary, docker_image, work):
     # Including the end marker the BWT fills exactly three 192-symbol sides.
-    # Exercise the original lookup table as well as the expanded 12-mer table.
+    # Exercise the original lookup table as well as the expanded table.
     seq = "".join(random.Random(72).choices("ACGT", k=3 * 192 - 1))
     (work / "ref.fa").write_text(f">tiny\n{seq}\n")
     reads = [(f"{i}_{strand}", read) for i in range(len(seq) - 49)

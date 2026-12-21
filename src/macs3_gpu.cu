@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <omp.h>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -585,8 +586,19 @@ using Scores = std::unordered_map<float, Score, ScoreHash>;
 
 Scores adjust_scores(const Candidates& passing, uint64_t tested_bp) {
     Scores scores;
-    for (const auto& batch : passing)
-        for (const auto& iv : batch.intervals()) scores[iv.pscore].bp += iv.end - iv.start;
+    // More threads would spend longer merging their maps than they save.
+    #pragma omp parallel num_threads(std::min(8, omp_get_max_threads()))
+    {
+        Scores local;
+        for (const auto& batch : passing) {
+            const auto intervals = batch.intervals();
+            #pragma omp for schedule(static) nowait
+            for (size_t i = 0; i < intervals.size(); ++i)
+                local[intervals[i].pscore].bp += intervals[i].end - intervals[i].start;
+        }
+        #pragma omp critical
+        for (const auto& [p, score] : local) scores[p].bp += score.bp;
+    }
     std::vector<float> pvalues;
     pvalues.reserve(scores.size());
     for (const auto& entry : scores) pvalues.push_back(entry.first);
@@ -687,8 +699,10 @@ void merge_peaks(const Candidates& passing, uint64_t tested_bp,
     // MACS3 emits level-2 regions only on chromosomes containing a complete
     // level-1 peak. One high-scoring base alone does not qualify a chromosome.
     std::vector<uint8_t> eligible(contigs.size(), !broad);
-    for (const auto& batch : passing) {
-        std::span<PassingInterval> intervals = batch.intervals();
+    #pragma omp parallel for schedule(dynamic)
+    for (size_t b = 0; b < passing.size(); ++b) {
+        std::vector<Peak> found;
+        std::span<PassingInterval> intervals = passing[b].intervals();
         if (broad) {
             int tid = -1, start = 0, end = 0;
             for (const auto& iv : intervals) {
@@ -711,11 +725,13 @@ void merge_peaks(const Candidates& passing, uint64_t tested_bp,
                    intervals[j].start - intervals[j-1].end <= gap) ++j;
             if (intervals[j-1].end - intervals[i].start >= stats.minlen_used) {
                 std::span<const PassingInterval> group(intervals.data() + i, j - i);
-                peaks.push_back(broad ? make_broad(group, scores) : make_narrow(group, scores));
-                if (cfg.use_pvalue) peaks.back().score = bed_score(peaks.back().neg_log10_p);
+                found.push_back(broad ? make_broad(group, scores) : make_narrow(group, scores));
+                if (cfg.use_pvalue) found.back().score = bed_score(found.back().neg_log10_p);
             }
             i = j;
         }
+        #pragma omp critical
+        peaks.insert(peaks.end(), found.begin(), found.end());
     }
     std::sort(peaks.begin(), peaks.end(), [&](const Peak& a, const Peak& b) {
         if (a.tid != b.tid) return contigs[a.tid].name < contigs[b.tid].name;

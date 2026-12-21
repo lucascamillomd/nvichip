@@ -80,6 +80,7 @@ SamWriter::~SamWriter() = default;
 
 SamWriter::SamWriter(const Bt2Index& idx, const AlignConfig& config) : index(idx), cfg(config) {
     if (!cfg.emit_sam) return;
+    index.map_reference();
     std::string header;
     if (!cfg.no_header) {
         header = "@HD\tVN:1.6\tSO:unsorted\n";

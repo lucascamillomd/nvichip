@@ -136,6 +136,7 @@ public:
     const Batch* next(double& io_seconds);
     uint32_t capacity() const;
     bool paired() const;
+    bool prefetches() const; // reads ahead from regular files
 
 private:
     struct Impl;
