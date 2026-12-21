@@ -42,5 +42,17 @@ int main() {
         cap.below(1000000);
     }
     assert(spp.below(1000000) == 744944 && cap.below(1000000) == 24217);
+    for (uint32_t total : {1u, 2u, 1000u, 4096u, 70001u}) {
+        for (uint32_t count : {0u, 1u, total / 3, total - 1, total}) {
+            SelectionRandom draws(total, SamplingStream::Diagnostic), batch(total, SamplingStream::Diagnostic);
+            std::vector<uint32_t> expected, rows(count + 1, UINT32_MAX);
+            for (uint32_t i = 0; expected.size() < count; ++i)
+                if (draws.below(total - i) < count - expected.size()) expected.push_back(i);
+            batch.select(total, count, rows.data());
+            rows.pop_back();
+            assert(rows == expected);
+            assert(draws.below(1000) == batch.below(1000));
+        }
+    }
     std::puts("[PASS] Calling and SPP sampling streams");
 }

@@ -28,6 +28,27 @@ public:
         }
     }
 
+    // Selection sampling of ascending row indices, with the draws of
+    // `below(total - i) < rows still needed` for each row i. Rejected draws
+    // and rows are frequent and unpredictable, so neither takes a branch.
+    void select(uint32_t total, uint32_t count, uint32_t* rows) {
+        if (count > total) throw std::invalid_argument("Cannot select more rows than the population holds");
+        uint32_t row = 0, needed = count;
+        while (needed) {
+            const unsigned bits = std::bit_width(total - row);
+            const uint32_t last = total - (1u << (bits - 1)); // last row drawn with this many bits
+            while (needed && row <= last) {
+                const uint32_t x = uint32_t(engine_()) >> (32 - bits);
+                const uint32_t remaining = total - row;
+                const uint32_t accepted = (x < remaining) & (x < needed);
+                *rows = row;
+                rows += accepted;
+                needed -= accepted;
+                row += x < remaining;
+            }
+        }
+    }
+
 private:
     std::mt19937 engine_;
 };

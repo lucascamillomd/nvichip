@@ -18,13 +18,17 @@ struct alignas(16) RefSegment {
 };
 static_assert(sizeof(RefSegment) == 16, "RefSegment must be 16 bytes");
 
+// Half-open BWT interval of a k-mer. Alignment lets the GPU load both at once.
+struct alignas(8) KmerRange {
+    uint32_t lo, hi;
+};
+
 // POD device view passed by value to CUDA kernels
 struct Bt2IndexDeviceView {
     const uint32_t* ebwt;           // Six pairs of bit planes + four cumulative checkpoints per side
     const uint32_t* offs;           // Sampled SA offsets (.2.bt2), stride = (1 << off_rate)
     const uint8_t*  ref4;           // 2-bit packed unambiguous genome (.4.bt2), LSB-first
-    const uint32_t* kmer_lo;        // 12-mer lookup table [lo, hi) (4^12 entries)
-    const uint32_t* kmer_hi;
+    const KmerRange* kmers;         // 4^kmer_chars entries, first base in the high bits
     const RefSegment* segments;     // Sorted by joined_off (and by (tid, contig_off))
     const uint32_t* contig_seg_beg; // [n_contigs] start index in segments for contig tid
     const uint32_t* contig_seg_end; // [n_contigs] end index (exclusive) in segments
@@ -37,7 +41,7 @@ struct Bt2IndexDeviceView {
     uint32_t off_mask;              // (1 << off_rate) - 1
     uint32_t n_segments;
     uint32_t n_contigs;
-    uint32_t kmer_chars;            // 12 (or 10 if small)
+    uint32_t kmer_chars;            // 12 or 13, or Bowtie2's own table size
 };
 
 class Bt2Index {
@@ -48,8 +52,8 @@ public:
     Bt2Index(const Bt2Index&) = delete;
     Bt2Index& operator=(const Bt2Index&) = delete;
 
-    // Load Bowtie2 index (<prefix>.1.bt2 .. .4.bt2) and upload to GPU + build 12-mer LUT
-    void load(const std::string& prefix, bool build_12mer_lut = true);
+    // Load Bowtie2 index (<prefix>.1.bt2 .. .4.bt2) and extend its k-mer table on the GPU
+    void load(const std::string& prefix, bool extend_kmers = true);
     void release_gpu();
 
     const Bt2IndexDeviceView& device_view() const { return d_view_; }
@@ -63,6 +67,8 @@ public:
     int64_t effective_acgt_size(const std::vector<std::string>& calling_contigs) const;
 
     // Packed reference for optional host-side SAM traceback.
+    // Call map_reference once before reading bases, which several threads may do.
+    void map_reference() const;
     std::vector<uint8_t> reference_bases(int32_t tid, int32_t start, int32_t span) const;
 
     // Map contig name -> tid (-1 if not found)
@@ -90,8 +96,7 @@ private:
     uint32_t* d_ebwt_ = nullptr;
     uint32_t* d_offs_ = nullptr;
     uint8_t*  d_ref4_ = nullptr;
-    uint32_t* d_kmer_lo_ = nullptr;
-    uint32_t* d_kmer_hi_ = nullptr;
+    KmerRange* d_kmers_ = nullptr;
     RefSegment* d_segments_ = nullptr;
     uint32_t* d_contig_seg_beg_ = nullptr;
     uint32_t* d_contig_seg_end_ = nullptr;

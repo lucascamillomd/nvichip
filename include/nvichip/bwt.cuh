@@ -5,6 +5,15 @@
 
 namespace nvichip {
 
+// Compact the even bits of a packed 16-base word into the low half.
+__device__ __forceinline__ uint32_t even_bits(uint32_t x) {
+    x &= 0x55555555u;
+    x = (x | (x >> 1)) & 0x33333333u;
+    x = (x | (x >> 2)) & 0x0f0f0f0fu;
+    x = (x | (x >> 4)) & 0x00ff00ffu;
+    return (x | (x >> 8)) & 0xffffu;
+}
+
 // A Bowtie2 side stores 192 symbols followed by four occurrence counts.
 // On the GPU each group of 32 symbols uses one low and one high bit plane.
 // Each checkpoint already includes the cumulative count of smaller symbols.

@@ -90,23 +90,42 @@ __global__ void make_bins(const AlignedFragment* rows, const uint32_t* selected,
 }
 
 __global__ void summarize_bins(const uint64_t* sorted, uint32_t n, int32_t* bins, StrandStats* by_strand) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const auto key = sorted[i];
-    const uint32_t bin = uint32_t(key);
-    bins[i] = bin;
-    if (i && key == sorted[i - 1]) return;
-    uint32_t end = i + 1;
-    while (end < n && key == sorted[end]) ++end;
-    auto& s = by_strand[key >> 32];
-    const uint32_t k = end - i;
-    if (!bin) { s.zero = k; return; }
-    atomicMin(&s.begin, i);
-    atomicAdd(&s.count, k);
-    atomicAdd(&s.unique, 1u);
-    atomicMin(&s.low, bin);
-    atomicMax(&s.high, bin);
-    atomicAdd(&s.square_sum, uint64_t(k) * k);
+    // Nearly every block lies within one strand. Its bins are totalled in
+    // shared memory to keep thousands of blocks off the same few counters.
+    __shared__ StrandStats block;
+    const uint32_t first = blockIdx.x * blockDim.x, i = first + threadIdx.x;
+    const uint32_t block_strand = sorted[first] >> 32;
+    if (!threadIdx.x) {
+        block.begin = block.low = UINT32_MAX;
+        block.count = block.unique = block.high = 0;
+        block.square_sum = 0;
+    }
+    __syncthreads();
+    auto add = [](StrandStats& s, uint32_t begin, uint32_t count, uint32_t unique,
+                  uint32_t low, uint32_t high, unsigned long long square_sum) {
+        atomicMin(&s.begin, begin);
+        atomicAdd(&s.count, count);
+        atomicAdd(&s.unique, unique);
+        atomicMin(&s.low, low);
+        atomicMax(&s.high, high);
+        atomicAdd(&s.square_sum, square_sum);
+    };
+    if (i < n) {
+        const auto key = sorted[i];
+        const uint32_t bin = uint32_t(key), strand = key >> 32;
+        bins[i] = bin;
+        if (!i || key != sorted[i - 1]) {
+            uint32_t end = i + 1;
+            while (end < n && key == sorted[end]) ++end;
+            const uint32_t k = end - i;
+            if (!bin) by_strand[strand].zero = k;
+            else if (strand == block_strand) add(block, i, k, 1, bin, bin, uint64_t(k) * k);
+            else add(by_strand[strand], i, k, 1, bin, bin, uint64_t(k) * k);
+        }
+    }
+    __syncthreads();
+    if (!threadIdx.x && block.count)
+        add(by_strand[block_strand], block.begin, block.count, block.unique, block.low, block.high, block.square_sum);
 }
 
 struct DeviceBins {
@@ -122,13 +141,7 @@ struct DeviceBins {
             // the selected row indices cross PCIe, never the fragment array.
             SelectionRandom rng(seed, SamplingStream::Diagnostic);
             auto indices = std::make_unique_for_overwrite<uint32_t[]>(n);
-            // A rejected draw overwrites the same slot on the next pass.
-            // This removes an unpredictable branch while preserving every
-            // draw and the order of accepted indices.
-            for (uint32_t i = 0, used = 0; used < n; ++i) {
-                indices[used] = i;
-                used += rng.below(lib.count - i) < n - used;
-            }
+            rng.select(lib.count, n, indices.get());
             selected.allocate(n);
             selected.upload(indices.get(), n);
         }

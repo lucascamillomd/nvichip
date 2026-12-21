@@ -29,15 +29,16 @@ class FragmentStore {
 public:
     size_t size() const { return total; }
 
+    // Qualities can be in host or device memory.
     void append(const AlignedFragment* rows, size_t n, const uint16_t* first, const uint16_t* second = nullptr) {
         if (total + n > INT32_MAX) throw std::runtime_error("Too many reads for CUB sort");
         if (chunks.empty() || chunks.back().capacity - chunks.back().used < n)
             chunks.emplace_back(std::max<size_t>(n, 1 << 18), second != nullptr);
         auto& c = chunks.back();
         cuda_check(cudaMemcpy(c.rows + c.used, rows, n * sizeof(*rows), cudaMemcpyDeviceToDevice), "buffer alignments");
-        cuda_check(cudaMemcpy(c.first + c.used, first, n * sizeof(*first), cudaMemcpyHostToDevice), "buffer qualities");
+        cuda_check(cudaMemcpy(c.first + c.used, first, n * sizeof(*first), cudaMemcpyDefault), "buffer qualities");
         if (second)
-            cuda_check(cudaMemcpy(c.second + c.used, second, n * sizeof(*second), cudaMemcpyHostToDevice), "buffer mate qualities");
+            cuda_check(cudaMemcpy(c.second + c.used, second, n * sizeof(*second), cudaMemcpyDefault), "buffer mate qualities");
         c.used += n;
         total += n;
     }
